@@ -1,6 +1,7 @@
 mod rag;
 mod threads;
 mod tools;
+mod ocr;
 
 use base64::Engine as _;
 use futures_util::StreamExt;
