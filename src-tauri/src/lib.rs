@@ -1,6 +1,8 @@
+mod rag;
 mod threads;
 mod tools;
 
+use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,18 +17,20 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
+const PREFERRED_EMBED_PORT: u16 = 38081;
 const IDLE_UNLOAD_SECS: u64 = 180;
+const EMBED_IDLE_UNLOAD_SECS: u64 = 90;
 const CHUNK_TIMEOUT_SECS: u64 = 30;
 const MAX_TOOL_ROUNDS: usize = 5;
 const MIN_CONTEXT_WINDOW: u32 = 16384;
 const MAX_HISTORY_MESSAGES: usize = 20;
 
 const DEFAULT_MANIFEST_JSON: &str = r#"{
-  "version": "2026.12",
+  "version": "2026.12-rag",
   "profiles": {
     "default": {
       "model_id": "gemma-4-e2b-it-q4_0",
@@ -35,9 +39,17 @@ const DEFAULT_MANIFEST_JSON: &str = r#"{
       "files": [
         {
           "name": "gemma-4-E2B-it-Q4_0.gguf",
+          "role": "chat",
           "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
           "sha256": "8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52",
           "bytes": 2840000000
+        },
+        {
+          "name": "bge-small-en-v1.5-f16.gguf",
+          "role": "embedding",
+          "url": "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-f16.gguf",
+          "sha256": "f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999",
+          "bytes": 67308128
         }
       ]
     }
@@ -47,6 +59,8 @@ const DEFAULT_MANIFEST_JSON: &str = r#"{
 #[derive(Deserialize, Serialize, Clone)]
 pub struct ModelFile {
     pub name: String,
+    #[serde(default)]
+    pub role: String,
     pub url: String,
     pub sha256: String,
     pub bytes: u64,
@@ -117,8 +131,6 @@ struct ToolCallAccum {
     arguments: String,
 }
 
-/// Strips internal model control-token blocks (`<|channel>...<channel|>`, `<|tool_call>...<tool_call|>`)
-/// from streamed assistant text so protocol tokens do not leak into the chat UI.
 #[derive(Default)]
 struct ContentSanitizer {
     buf: String,
@@ -208,9 +220,25 @@ pub struct ProcessSlot {
     pub last_error: Option<String>,
 }
 
+impl ProcessSlot {
+    fn new() -> Self {
+        Self {
+            child: None,
+            port: None,
+            ready: false,
+            last_active: Instant::now(),
+            recent_logs: VecDeque::with_capacity(30),
+            last_error: None,
+        }
+    }
+}
+
 pub struct AppState {
     pub process: Arc<StdMutex<ProcessSlot>>,
+    pub embed_process: Arc<StdMutex<ProcessSlot>>,
     pub start_lock: Arc<AsyncMutex<()>>,
+    pub embed_start_lock: Arc<AsyncMutex<()>>,
+    pub rag_cache: Arc<rag::RagCache>,
     pub is_downloading: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
     pub chat_cancel: Arc<AtomicBool>,
@@ -290,12 +318,6 @@ async fn resolve_profile(app: &AppHandle, http: &reqwest::Client) -> Result<Mode
                     }
                 }
             }
-        }
-    }
-
-    if let Ok(cached_text) = fs::read_to_string(&cached_manifest_path).await {
-        if let Ok(manifest) = serde_json::from_str::<Manifest>(&cached_text) {
-            return select_profile_from_manifest(&manifest);
         }
     }
 
@@ -408,13 +430,21 @@ async fn is_profile_ready(app: &AppHandle, profile: &ModelProfile) -> Result<boo
     Ok(true)
 }
 
-fn primary_weight_path(dir: &Path, profile: &ModelProfile) -> PathBuf {
+fn chat_weight_path(dir: &Path, profile: &ModelProfile) -> PathBuf {
     profile
         .files
         .iter()
-        .find(|f| f.name.ends_with(".gguf") || f.name.ends_with(".safetensors"))
+        .find(|f| f.role == "chat" || (f.role.is_empty() && f.name.ends_with(".gguf")))
         .map(|f| dir.join(&f.name))
         .unwrap_or_else(|| dir.join(&profile.files[0].name))
+}
+
+fn embedding_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
+    profile
+        .files
+        .iter()
+        .find(|f| f.role == "embedding")
+        .map(|f| dir.join(&f.name))
 }
 
 fn pick_available_port(preferred: u16) -> Result<u16, String> {
@@ -470,7 +500,7 @@ async fn start_sidecar_and_wait(
         return Err("Assistant setup is incomplete. Please finish downloading first.".into());
     }
 
-    let weight_path = primary_weight_path(&dir, profile);
+    let weight_path = chat_weight_path(&dir, profile);
     let port = pick_available_port(PREFERRED_PORT)?;
     emit_sidecar_status(app, "starting", None);
 
@@ -596,18 +626,172 @@ async fn start_sidecar_and_wait(
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-    {
-        if let Ok(mut slot) = state.process.lock() {
-            if let Some(child) = slot.child.take() {
-                let _ = child.kill();
-            }
-            slot.ready = false;
+    if let Ok(mut slot) = state.process.lock() {
+        if let Some(child) = slot.child.take() {
+            let _ = child.kill();
         }
+        slot.ready = false;
     }
     let msg = "The assistant took too long to warm up. Please try reconnecting.".to_string();
     emit_sidecar_status(app, "error", Some(msg.clone()));
     Err(msg)
 }
+
+/// Starts the lightweight local embedding sidecar (`bge-small-en-v1.5-f16.gguf`) on demand
+/// and automatically unloads it after 90 seconds of inactivity to keep RAM usage minimal.
+pub async fn ensure_embedding_sidecar(app: &AppHandle, state: &AppState) -> Result<u16, String> {
+    let _guard = state.embed_start_lock.lock().await;
+
+    {
+        let mut slot = state
+            .embed_process
+            .lock()
+            .map_err(|_| "Embedding state lock error")?;
+        slot.last_active = Instant::now();
+        if slot.child.is_some() && slot.ready {
+            if let Some(p) = slot.port {
+                return Ok(p);
+            }
+        }
+        if let Some(stale) = slot.child.take() {
+            let _ = stale.kill();
+        }
+        slot.ready = false;
+        slot.last_error = None;
+        slot.recent_logs.clear();
+    }
+
+    let profile = resolve_profile(app, &state.http).await?;
+    let dir = models_base_dir(app)?.join(&profile.model_id);
+    let embed_path = embedding_weight_path(&dir, &profile)
+        .ok_or_else(|| "No local embedding model configured in manifest.".to_string())?;
+
+    if !fs::try_exists(&embed_path).await.unwrap_or(false) {
+        return Err(
+            "Local embedding model is not downloaded yet. Complete the initial model setup first."
+                .into(),
+        );
+    }
+
+    let port = pick_available_port(PREFERRED_EMBED_PORT)?;
+    let port_arg = port.to_string();
+    let model_arg = embed_path.to_string_lossy().to_string();
+
+    let sidecar_cmd = app
+        .shell()
+        .sidecar("llama-server")
+        .map_err(|e| format!("Assistant engine binary missing ({e})."))?
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_arg,
+            "-m",
+            &model_arg,
+            "--embeddings",
+            "--pooling",
+            "cls",
+            "-c",
+            "2048",
+            "-b",
+            "2048",
+            "-ub",
+            "2048",
+            "-np",
+            "1",
+            "-ngl",
+            "99",
+        ]);
+
+    let (mut rx, child) = sidecar_cmd
+        .spawn()
+        .map_err(|e| format!("Could not start local embedding engine: {e}"))?;
+
+    {
+        let mut slot = state
+            .embed_process
+            .lock()
+            .map_err(|_| "Embedding state lock error")?;
+        slot.child = Some(child);
+        slot.port = Some(port);
+        slot.ready = false;
+        slot.last_active = Instant::now();
+    }
+
+    let proc_for_rx = state.embed_process.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) | CommandEvent::Stderr(bytes) => {
+                    let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !line.is_empty() {
+                        if let Ok(mut slot) = proc_for_rx.lock() {
+                            if slot.recent_logs.len() >= 20 {
+                                slot.recent_logs.pop_front();
+                            }
+                            slot.recent_logs.push_back(line);
+                        }
+                    }
+                }
+                CommandEvent::Terminated(payload) => {
+                    if let Ok(mut slot) = proc_for_rx.lock() {
+                        if !slot.ready {
+                            slot.last_error =
+                                Some(format!("Embedding server exited (code {:?})", payload.code));
+                        }
+                        slot.child = None;
+                        slot.ready = false;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    for _ in 0..90 {
+        {
+            let slot = state
+                .embed_process
+                .lock()
+                .map_err(|_| "Embedding state lock error")?;
+            if slot.child.is_none() {
+                return Err(slot
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "Embedding engine exited unexpectedly.".into()));
+            }
+        }
+
+        if let Ok(resp) = state
+            .http
+            .get(&health_url)
+            .timeout(Duration::from_millis(1000))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(mut slot) = state.embed_process.lock() {
+                    slot.ready = true;
+                    slot.last_active = Instant::now();
+                }
+                return Ok(port);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    if let Ok(mut slot) = state.embed_process.lock() {
+        if let Some(child) = slot.child.take() {
+            let _ = child.kill();
+        }
+        slot.ready = false;
+    }
+    Err("Local embedding engine timed out during startup.".into())
+}
+
+// ---------------- TAURI COMMANDS ----------------
 
 #[tauri::command]
 async fn get_initial_state(
@@ -678,8 +862,12 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
         .await
         .map_err(|e| format!("Could not create storage directory: {e}"))?;
 
+    let grand_total: u64 = profile.files.iter().map(|f| f.bytes).sum();
+    let mut completed_prior_files = 0u64;
+
     for mf in &profile.files {
         if is_file_verified(&dir, mf).await {
+            completed_prior_files += mf.bytes;
             continue;
         }
 
@@ -708,6 +896,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
                     let len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
                     let _ =
                         fs::write(&stamp_path, format!("{}:{len}", mf.sha256.to_lowercase())).await;
+                    completed_prior_files += mf.bytes;
                     continue;
                 }
             }
@@ -726,8 +915,8 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             let _ = app.emit(
                 "model-download-progress",
                 DownloadProgressPayload {
-                    downloaded: existing_len,
-                    total: mf.bytes,
+                    downloaded: completed_prior_files + existing_len,
+                    total: grand_total,
                     speed_bps: 0,
                     status: "error".into(),
                     message: Some(err.clone()),
@@ -737,7 +926,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
         }
 
         let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let (mut downloaded, total, mut file) = if is_partial {
+        let (mut downloaded, file_total, mut file) = if is_partial {
             let total = resp
                 .content_length()
                 .map(|rem| existing_len + rem)
@@ -771,8 +960,8 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
                 let _ = app.emit(
                     "model-download-progress",
                     DownloadProgressPayload {
-                        downloaded,
-                        total,
+                        downloaded: completed_prior_files + downloaded,
+                        total: grand_total,
                         speed_bps: 0,
                         status: "paused".into(),
                         message: None,
@@ -813,8 +1002,8 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
                 let _ = app.emit(
                     "model-download-progress",
                     DownloadProgressPayload {
-                        downloaded,
-                        total,
+                        downloaded: completed_prior_files + downloaded,
+                        total: grand_total.max(completed_prior_files + file_total),
                         speed_bps,
                         status: "downloading".into(),
                         message: None,
@@ -833,8 +1022,8 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
         let _ = app.emit(
             "model-download-progress",
             DownloadProgressPayload {
-                downloaded,
-                total: downloaded.max(total),
+                downloaded: completed_prior_files + downloaded,
+                total: grand_total.max(completed_prior_files + downloaded),
                 speed_bps: 0,
                 status: "verifying".into(),
                 message: None,
@@ -850,8 +1039,8 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             let _ = app.emit(
                 "model-download-progress",
                 DownloadProgressPayload {
-                    downloaded: 0,
-                    total,
+                    downloaded: completed_prior_files,
+                    total: grand_total,
                     speed_bps: 0,
                     status: "error".into(),
                     message: Some(err.clone()),
@@ -872,6 +1061,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             format!("{}:{final_len}", mf.sha256.to_lowercase()),
         )
         .await;
+        completed_prior_files += final_len;
     }
 
     let _ = app.emit(
@@ -912,6 +1102,86 @@ async fn set_searxng_url(app: AppHandle, url: Option<String>) -> Result<String, 
     tools::save_searxng_url(&app, url).await
 }
 
+// --- Local Document RAG Commands ---
+
+#[tauri::command]
+async fn ingest_document_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    file_name: String,
+    bytes_base64: String,
+) -> Result<rag::IndexedDocument, String> {
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|e| format!("Invalid Base64 file payload: {e}"))?;
+
+    let embed_port = ensure_embedding_sidecar(&app, &state).await?;
+    if let Ok(mut slot) = state.embed_process.lock() {
+        slot.last_active = Instant::now();
+    }
+
+    rag::ingest_bytes(
+        &app,
+        &state.http,
+        &state.rag_cache,
+        embed_port,
+        &thread_id,
+        &file_name,
+        raw_bytes,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn ingest_document_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<rag::IndexedDocument>, String> {
+    let embed_port = ensure_embedding_sidecar(&app, &state).await?;
+    if let Ok(mut slot) = state.embed_process.lock() {
+        slot.last_active = Instant::now();
+    }
+
+    let mut indexed = Vec::with_capacity(paths.len());
+    for p in paths {
+        let doc = rag::ingest_file_from_path(
+            &app,
+            &state.http,
+            &state.rag_cache,
+            embed_port,
+            &thread_id,
+            &p,
+        )
+        .await?;
+        indexed.push(doc);
+    }
+    Ok(indexed)
+}
+
+#[tauri::command]
+async fn list_thread_documents(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Vec<rag::IndexedDocument>, String> {
+    rag::list_documents(&app, &state.rag_cache, &thread_id).await
+}
+
+#[tauri::command]
+async fn remove_thread_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    doc_id: String,
+) -> Result<Vec<rag::IndexedDocument>, String> {
+    rag::remove_document(&app, &state.rag_cache, &thread_id, &doc_id).await
+}
+
+// --- Chat Thread Storage Commands ---
+
 #[tauri::command]
 async fn list_chat_threads(app: AppHandle) -> Result<Vec<threads::ChatThreadSummary>, String> {
     threads::list_threads(&app).await
@@ -943,7 +1213,12 @@ async fn rename_chat_thread(
 }
 
 #[tauri::command]
-async fn delete_chat_thread(app: AppHandle, thread_id: String) -> Result<(), String> {
+async fn delete_chat_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    rag::delete_thread_index(&app, &state.rag_cache, &thread_id).await;
     threads::delete_thread(&app, &thread_id).await
 }
 
@@ -957,7 +1232,7 @@ async fn send_chat_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
-    _thread_id: String,
+    thread_id: String,
     messages: Vec<ChatMessage>,
     allow_online_tools: bool,
     response_style: Option<String>,
@@ -979,14 +1254,72 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
+    // Check if this chat thread has local indexed RAG documents
+    let attached_docs = rag::list_documents(&app, &state.rag_cache, &thread_id)
+        .await
+        .unwrap_or_default();
+
+    let mut auto_rag_passages = Vec::new();
+    if !attached_docs.is_empty() {
+        if let Some(last_user) = clean_history.iter().rev().find(|m| m.role == "user") {
+            let step_id = "local_rag_retrieve".to_string();
+            let doc_count = attached_docs.len();
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id: step_id.clone(),
+                    label: format!("Searching {doc_count} attached local document(s)..."),
+                    status: "running".into(),
+                },
+            );
+
+            if let Ok(embed_port) = ensure_embedding_sidecar(&app, &state).await {
+                if let Ok(mut slot) = state.embed_process.lock() {
+                    slot.last_active = Instant::now();
+                }
+                if let Ok(hits) = rag::search_thread_documents(
+                    &app,
+                    &state.http,
+                    &state.rag_cache,
+                    embed_port,
+                    &thread_id,
+                    &last_user.content,
+                    None,
+                    6,
+                )
+                .await
+                {
+                    auto_rag_passages = hits;
+                }
+            }
+
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id,
+                    label: format!(
+                        "Retrieved {} passage(s) from {} local document(s)",
+                        auto_rag_passages.len(),
+                        doc_count
+                    ),
+                    status: "done".into(),
+                },
+            );
+        }
+    }
+
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let tool_defs = tools::tool_definitions(allow_online_tools);
+    let mut has_indexed_docs = !attached_docs.is_empty();
 
     let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(clean_history.len() + 8);
     api_messages.push(serde_json::json!({
         "role": "system",
         "content": tools::build_system_prompt(
             allow_online_tools,
+            &attached_docs,
+            &auto_rag_passages,
             response_style.as_deref(),
             language.as_deref(),
             user_name.as_deref(),
@@ -1014,6 +1347,7 @@ async fn send_chat_stream(
             return Ok(());
         }
 
+        let tool_defs = tools::tool_definitions(allow_online_tools, has_indexed_docs);
         let allow_tools_this_round = round < MAX_TOOL_ROUNDS;
         let body = if allow_tools_this_round {
             serde_json::json!({
@@ -1206,7 +1540,13 @@ async fn send_chat_stream(
                 },
             );
 
-            let tool_output = tools::execute_tool(&app, &state.http, &fn_name, &args_val).await;
+            let tool_output =
+                tools::execute_tool(&app, &state, &thread_id, &fn_name, &args_val).await;
+
+            // If the LLM just indexed a desktop document in Round 0, unlock `search_documents` for Round 1
+            if fn_name == "index_local_document" && tool_output.contains("\"status\":\"indexed\"") {
+                has_indexed_docs = true;
+            }
 
             let _ = app.emit(
                 "chat-tool-activity",
@@ -1250,34 +1590,38 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
                 let _ = child.kill();
             }
         }
+        if let Ok(mut slot) = state.embed_process.lock() {
+            slot.ready = false;
+            if let Some(child) = slot.child.take() {
+                let _ = child.kill();
+            }
+        }
     }
 }
 
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CraftGPTDesktop/0.8.0")
+        .user_agent("CraftGPTDesktop/0.9.0")
         .build()
         .expect("Failed to construct HTTP client");
 
-    let process = Arc::new(StdMutex::new(ProcessSlot {
-        child: None,
-        port: None,
-        ready: false,
-        last_active: Instant::now(),
-        recent_logs: VecDeque::with_capacity(30),
-        last_error: None,
-    }));
+    let process = Arc::new(StdMutex::new(ProcessSlot::new()));
+    let embed_process = Arc::new(StdMutex::new(ProcessSlot::new()));
     let active_streams = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
     let idle_process = process.clone();
+    let idle_embed_process = embed_process.clone();
     let idle_streams = active_streams.clone();
     let idle_shutting_down = shutting_down.clone();
 
     let app_state = AppState {
         process,
+        embed_process,
         start_lock: Arc::new(AsyncMutex::new(())),
+        embed_start_lock: Arc::new(AsyncMutex::new(())),
+        rag_cache: Arc::new(RwLock::new(HashMap::new())),
         is_downloading: Arc::new(AtomicBool::new(false)),
         download_cancel: Arc::new(AtomicBool::new(false)),
         chat_cancel: Arc::new(AtomicBool::new(false)),
@@ -1307,6 +1651,22 @@ pub fn build_app() -> tauri::App {
                     if idle_shutting_down.load(Ordering::SeqCst) {
                         break;
                     }
+
+                    // 1. Unload embedding sidecar after 90s of inactivity
+                    if let Ok(mut emb) = idle_embed_process.lock() {
+                        if emb.child.is_some()
+                            && emb.ready
+                            && emb.last_active.elapsed()
+                                > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
+                        {
+                            emb.ready = false;
+                            if let Some(child) = emb.child.take() {
+                                let _ = child.kill();
+                            }
+                        }
+                    }
+
+                    // 2. Unload primary chat LLM sidecar after 180s of inactivity
                     if idle_streams.load(Ordering::SeqCst) > 0 {
                         continue;
                     }
@@ -1347,6 +1707,10 @@ pub fn build_app() -> tauri::App {
             clear_chat_memory,
             get_searxng_url,
             set_searxng_url,
+            ingest_document_bytes,
+            ingest_document_paths,
+            list_thread_documents,
+            remove_thread_document,
             list_chat_threads,
             load_chat_thread,
             save_chat_thread,
