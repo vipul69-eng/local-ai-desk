@@ -19,6 +19,8 @@ use tauri_plugin_shell::ShellExt;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tauri::{PhysicalPosition, Position, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
@@ -1742,6 +1744,153 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
     }
 }
 
+const QUICK_BAR_LABEL: &str = "quick-bar";
+const QUICK_BAR_WIDTH: f64 = 640.0;
+const QUICK_BAR_COMPACT_HEIGHT: f64 = 124.0;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn macos_configure_floating_window(ns_window_ptr: *mut std::ffi::c_void);
+    fn macos_show_floating_window(ns_window_ptr: *mut std::ffi::c_void);
+}
+
+fn create_quick_bar_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(QUICK_BAR_LABEL) {
+        return Ok(existing);
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        QUICK_BAR_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("Local Desk Quick Bar")
+    .inner_size(QUICK_BAR_WIDTH, QUICK_BAR_COMPACT_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .visible_on_all_workspaces(true)
+    .build()
+    .map_err(|e| format!("Failed creating floating quick bar: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            macos_configure_floating_window(ns_win);
+        }
+    }
+
+    // Intercept OS close (e.g. Cmd+W) and hide instead so the hotkey reopens instantly
+    let win_for_close = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win_for_close.hide();
+        }
+    });
+
+    Ok(win)
+}
+
+/// Centers the floating bar near the top of whichever display currently holds the mouse cursor.
+fn position_on_active_monitor(app: &AppHandle, win: &WebviewWindow) {
+    let cursor = app.cursor_position().ok();
+    let monitors = app.available_monitors().unwrap_or_default();
+
+    let target_monitor = cursor
+        .and_then(|pos| {
+            monitors.iter().find(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                let x = pos.x;
+                let y = pos.y;
+                x >= mp.x as f64
+                    && x < (mp.x + ms.width as i32) as f64
+                    && y >= mp.y as f64
+                    && y < (mp.y + ms.height as i32) as f64
+            })
+        })
+        .cloned()
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    if let Some(mon) = target_monitor {
+        let mp = mon.position();
+        let ms = mon.size();
+        let scale = mon.scale_factor();
+        let win_phys_w = (QUICK_BAR_WIDTH * scale).round() as i32;
+
+        let x = mp.x + ((ms.width as i32 - win_phys_w) / 2).max(0);
+        let y = mp.y + ((ms.height as f64) * 0.16).round() as i32;
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    }
+}
+
+fn toggle_quick_bar(app: &AppHandle) {
+    let Ok(win) = create_quick_bar_window(app) else {
+        return;
+    };
+
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.hide();
+        return;
+    }
+
+    position_on_active_monitor(app, &win);
+    let _ = win.show();
+
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            macos_show_floating_window(ns_win);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_focus();
+    }
+
+    let _ = win.emit("quick-bar-shown", ());
+}
+
+#[tauri::command]
+async fn hide_quick_bar(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(QUICK_BAR_LABEL) {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_main_window(app: AppHandle, thread_id: Option<String>) -> Result<(), String> {
+    if let Some(qb) = app.get_webview_window(QUICK_BAR_LABEL) {
+        let _ = qb.hide();
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.unminimize();
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+        if let Some(tid) = thread_id {
+            let _ = main_win.emit("open-thread-in-main", tid);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hotkey_label() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "⌥ Space".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl+Shift+Space".into()
+    }
+}
+
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -1779,8 +1928,27 @@ pub fn build_app() -> tauri::App {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_quick_bar(app);
+                    }
+                })
+                .build(),
+        )
         .manage(app_state)
         .setup(move |app| {
+            let _ = create_quick_bar_window(app.handle());
+
+            #[cfg(target_os = "macos")]
+            let hotkey = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+            #[cfg(not(target_os = "macos"))]
+            let hotkey = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+
+            if let Err(err) = app.global_shortcut().register(hotkey) {
+                eprintln!("Could not register global hotkey: {err}");
+            }
             let boot_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = boot_handle.state::<AppState>();
@@ -1862,7 +2030,10 @@ pub fn build_app() -> tauri::App {
             load_chat_thread,
             save_chat_thread,
             rename_chat_thread,
-            delete_chat_thread
+            delete_chat_thread,
+            hide_quick_bar,
+            open_main_window,
+            get_hotkey_label,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
