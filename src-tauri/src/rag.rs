@@ -7,15 +7,17 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::fs;
 use tokio::sync::RwLock;
 
-const CHUNK_TARGET_CHARS: usize = 1_100;
-const CHUNK_OVERLAP_CHARS: usize = 200;
-const EMBED_BATCH_SIZE: usize = 8;
-const MAX_DOCUMENT_BYTES: u64 = 60 * 1024 * 1024; // 60 MB safety cap per file
+/// Safe ceilings for 512-token BERT embedding models (`bge-small-en-v1.5`).
+const CHUNK_MAX_CHARS: usize = 900;
+const CHUNK_MAX_EST_TOKENS: usize = 340;
+const CHUNK_OVERLAP_CHARS: usize = 150;
+const EMBED_BATCH_SIZE: usize = 4;
+const MAX_DOCUMENT_BYTES: u64 = 150 * 1024 * 1024; // 150 MB cap for slide/image-heavy PDFs
 const BGE_QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -28,6 +30,8 @@ pub struct IndexedDocument {
     pub chunk_count: usize,
     pub total_chars: usize,
     pub added_at: String,
+    #[serde(default)]
+    pub outline: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -52,7 +56,6 @@ pub struct ThreadRagIndex {
     pub embedding_dim: usize,
     pub documents: Vec<IndexedDocument>,
     pub chunks: Vec<DocumentChunk>,
-    /// Flat row-major buffer of L2-normalized vectors: length == chunks.len() * embedding_dim
     pub vectors: Vec<f32>,
 }
 
@@ -74,6 +77,11 @@ pub struct RetrievedPassage {
     pub chunk_index: usize,
     pub score: f32,
     pub content: String,
+}
+
+enum EmbedHttpError {
+    Transport(String),
+    ServerStatus(u16, String),
 }
 
 pub type RagCache = RwLock<HashMap<String, ThreadRagIndex>>;
@@ -268,7 +276,7 @@ pub async fn delete_thread_index(app: &AppHandle, cache: &RagCache, thread_id: &
     }
 }
 
-// ---------------- 2. PURE-RUST MULTI-FORMAT DOCUMENT PARSING ----------------
+// ---------------- 2. CRASH-SAFE MULTI-PAGE DOCUMENT PARSING ----------------
 
 pub fn expand_user_path(raw_path: &str) -> PathBuf {
     let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
@@ -282,9 +290,7 @@ pub fn expand_user_path(raw_path: &str) -> PathBuf {
 
 pub async fn ingest_file_from_path(
     app: &AppHandle,
-    http: &reqwest::Client,
-    cache: &RagCache,
-    embed_port: u16,
+    state: &crate::AppState,
     thread_id: &str,
     raw_path: &str,
 ) -> Result<IndexedDocument, String> {
@@ -298,7 +304,7 @@ pub async fn ingest_file_from_path(
     }
     if meta.len() > MAX_DOCUMENT_BYTES {
         return Err(format!(
-            "File is too large ({:.1} MB). Maximum supported size is 60 MB.",
+            "File is too large ({:.1} MB). Maximum supported size is 150 MB.",
             meta.len() as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -312,31 +318,36 @@ pub async fn ingest_file_from_path(
         .await
         .map_err(|e| format!("Failed reading '{}': {e}", file_name))?;
 
-    ingest_bytes(app, http, cache, embed_port, thread_id, &file_name, bytes).await
+    ingest_bytes(app, state, thread_id, &file_name, bytes).await
 }
 
 pub async fn ingest_bytes(
     app: &AppHandle,
-    http: &reqwest::Client,
-    cache: &RagCache,
-    embed_port: u16,
+    state: &crate::AppState,
     thread_id: &str,
     file_name: &str,
     bytes: Vec<u8>,
 ) -> Result<IndexedDocument, String> {
+    let _embed_guard = crate::EmbedActivityGuard::new(state);
+
     if bytes.is_empty() {
         return Err(format!("'{file_name}' is empty."));
     }
     if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(format!("'{file_name}' exceeds the 60 MB size limit."));
+        return Err(format!("'{file_name}' exceeds the 150 MB size limit."));
     }
 
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let sha256 = format!("{:x}", hasher.finalize());
 
-    let mut idx = load_or_init_thread_index(app, cache, thread_id).await?;
-    if let Some(existing) = idx.documents.iter().find(|d| d.sha256 == sha256).cloned() {
+    let existing_idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
+    if let Some(existing) = existing_idx
+        .documents
+        .iter()
+        .find(|d| d.sha256 == sha256)
+        .cloned()
+    {
         return Ok(existing);
     }
 
@@ -345,18 +356,23 @@ pub async fn ingest_bytes(
     let name_owned = file_name.to_string();
     let pages = tokio::task::spawn_blocking(move || extract_document_pages(&name_owned, &bytes))
         .await
-        .map_err(|e| format!("Document parser task failed: {e}"))??;
+        .map_err(|e| format!("Document parser worker failed: {e}"))?
+        .map_err(|err| {
+            emit_progress(app, thread_id, file_name, "error", 0, 0, Some(err.clone()));
+            err
+        })?;
 
     let total_chars: usize = pages.iter().map(|(_, t)| t.chars().count()).sum();
     if total_chars == 0 {
         let err = format!(
-            "No readable text found in '{file_name}'. (Scanned image-only PDFs require OCR first.)"
+            "No selectable text found in '{file_name}'. (Scanned image-only PDFs contain page bitmaps without an embedded text layer.)"
         );
         emit_progress(app, thread_id, file_name, "error", 0, 0, Some(err.clone()));
         return Err(err);
     }
 
     let doc_id = format!("doc_{}", &sha256[..12]);
+    let outline = build_document_outline(&pages);
     let raw_chunks = build_overlapping_chunks(&doc_id, file_name, &pages);
     if raw_chunks.is_empty() {
         return Err(format!("Could not segment text from '{file_name}'."));
@@ -365,25 +381,26 @@ pub async fn ingest_bytes(
     let total_chunks = raw_chunks.len();
     emit_progress(app, thread_id, file_name, "embedding", 0, total_chunks, None);
 
-    let mut all_vectors: Vec<f32> = Vec::new();
-    let mut detected_dim = idx.embedding_dim;
+    let mut all_vectors: Vec<f32> = Vec::with_capacity(total_chunks * 384);
+    let mut detected_dim = existing_idx.embedding_dim;
 
-    for (batch_start, batch) in raw_chunks.chunks(EMBED_BATCH_SIZE).enumerate() {
+    for (batch_idx, batch) in raw_chunks.chunks(EMBED_BATCH_SIZE).enumerate() {
+        if state.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Application is shutting down.".into());
+        }
+
         let inputs: Vec<String> = batch
             .iter()
-            .map(|c| match c.page_number {
-                Some(p) => format!("[File: {} | Page {}]\n{}", c.file_name, p, c.content),
-                None => format!("[File: {}]\n{}", c.file_name, c.content),
-            })
+            .map(|c| format_chunk_for_embedding(&c.file_name, c.page_number, &c.content))
             .collect();
 
-        let batch_vecs = embed_texts_local(http, embed_port, &inputs).await.map_err(|e| {
+        let batch_vecs = embed_texts_local(app, state, &inputs).await.map_err(|e| {
             emit_progress(
                 app,
                 thread_id,
                 file_name,
                 "error",
-                0,
+                batch_idx * EMBED_BATCH_SIZE,
                 total_chunks,
                 Some(e.clone()),
             );
@@ -402,7 +419,7 @@ pub async fn ingest_bytes(
             all_vectors.extend_from_slice(&vec);
         }
 
-        let done_count = ((batch_start + 1) * EMBED_BATCH_SIZE).min(total_chunks);
+        let done_count = ((batch_idx + 1) * EMBED_BATCH_SIZE).min(total_chunks);
         emit_progress(
             app,
             thread_id,
@@ -422,18 +439,18 @@ pub async fn ingest_bytes(
         chunk_count: total_chunks,
         total_chars,
         added_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        outline,
     };
 
-    // Replace older version if a different file had the exact same filename in this thread
+    // Reload index right before committing in case multiple files were queued sequentially
+    let mut idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
     if idx
         .documents
         .iter()
         .any(|d| d.file_name.eq_ignore_ascii_case(file_name))
     {
-        idx = {
-            let _ = remove_document(app, cache, thread_id, file_name).await?;
-            load_or_init_thread_index(app, cache, thread_id).await?
-        };
+        let _ = remove_document(app, &state.rag_cache, thread_id, file_name).await?;
+        idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
     }
 
     idx.embedding_dim = detected_dim;
@@ -441,7 +458,7 @@ pub async fn ingest_bytes(
     idx.chunks.extend(raw_chunks);
     idx.vectors.extend(all_vectors);
 
-    persist_thread_index(app, cache, thread_id, &idx).await?;
+    persist_thread_index(app, &state.rag_cache, thread_id, &idx).await?;
     emit_progress(
         app,
         thread_id,
@@ -453,6 +470,14 @@ pub async fn ingest_bytes(
     );
 
     Ok(doc_record)
+}
+
+fn format_chunk_for_embedding(file_name: &str, page_number: Option<usize>, content: &str) -> String {
+    let short_name: String = file_name.chars().take(60).collect();
+    match page_number {
+        Some(p) => format!("[File: {short_name} | Page {p}]\n{content}"),
+        None => format!("[File: {short_name}]\n{content}"),
+    }
 }
 
 fn emit_progress(
@@ -491,53 +516,112 @@ fn extract_document_pages(
         "pdf" => extract_pdf_pages(bytes),
         "docx" => {
             let text = extract_docx_text(bytes)?;
-            Ok(vec![(None, normalize_whitespace(&text))])
+            Ok(paginate_long_plain_text(&normalize_document_text(&text)))
         }
         "html" | "htm" => {
             let rendered = html2text::from_read(bytes, 110)
                 .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned());
-            Ok(vec![(None, normalize_whitespace(&rendered))])
+            Ok(paginate_long_plain_text(&normalize_document_text(&rendered)))
         }
         "txt" | "md" | "markdown" | "csv" | "tsv" | "json" | "yaml" | "yml" | "toml" | "xml"
         | "log" | "ini" | "env" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp"
         | "h" | "hpp" | "java" | "go" | "rb" | "php" | "sql" | "sh" | "css" => {
             let text = String::from_utf8_lossy(bytes).into_owned();
-            Ok(vec![(None, normalize_whitespace(&text))])
+            Ok(paginate_long_plain_text(&normalize_document_text(&text)))
         }
-        _ => {
-            // Heuristic fallback: allow clean UTF-8 text files even with uncommon extensions
-            match std::str::from_utf8(bytes) {
-                Ok(valid_utf8) => Ok(vec![(None, normalize_whitespace(valid_utf8))]),
-                Err(_) => Err(format!(
-                    "Unsupported binary document format '.{ext}'. Supported formats: PDF, DOCX, HTML, MD, CSV, JSON, TXT, and source code files."
-                )),
-            }
-        }
+        _ => match std::str::from_utf8(bytes) {
+            Ok(valid_utf8) => Ok(paginate_long_plain_text(&normalize_document_text(
+                valid_utf8,
+            ))),
+            Err(_) => Err(format!(
+                "Unsupported binary file '.{ext}'. Supported formats: PDF, DOCX, HTML, MD, CSV, JSON, TXT, and source code."
+            )),
+        },
     }
 }
 
+/// Splits long non-PDF documents (e.g. 30-page DOCX or Markdown files) into logical ~2,800-char
+/// sections so `page_count`, outlines, and `read_document_pages` work uniformly across all formats.
+fn paginate_long_plain_text(cleaned: &str) -> Vec<(Option<usize>, String)> {
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    if cleaned.chars().count() <= 3_200 {
+        return vec![(Some(1), cleaned.to_string())];
+    }
+
+    let mut sections = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+    let mut page_no = 1usize;
+
+    for line in cleaned.lines() {
+        let line_chars = line.chars().count() + 1;
+        if current_chars >= 2_800 && (line.is_empty() || current_chars + line_chars > 3_600) {
+            let trimmed = current.trim().to_string();
+            if !trimmed.is_empty() {
+                sections.push((Some(page_no), trimmed));
+                page_no += 1;
+            }
+            current.clear();
+            current_chars = 0;
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+        current_chars += line_chars;
+    }
+
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        sections.push((Some(page_no), tail));
+    }
+    sections
+}
+
 fn extract_pdf_pages(bytes: &[u8]) -> Result<Vec<(Option<usize>, String)>, String> {
-    match pdf_extract::extract_text_from_mem_by_pages(bytes) {
-        Ok(raw_pages) => {
-            let mut out = Vec::with_capacity(raw_pages.len());
-            for (idx, page_text) in raw_pages.into_iter().enumerate() {
-                let cleaned = normalize_whitespace(&page_text);
-                if !cleaned.is_empty() {
-                    out.push((Some(idx + 1), cleaned));
+    let by_page = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem_by_pages(bytes)
+    }));
+
+    if let Ok(Ok(raw_pages)) = by_page {
+        let mut out = Vec::with_capacity(raw_pages.len());
+        for (idx, page_text) in raw_pages.into_iter().enumerate() {
+            let cleaned = normalize_document_text(&page_text);
+            if !cleaned.is_empty() {
+                out.push((Some(idx + 1), cleaned));
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
+    // Fallback if per-page extraction panicked or errored on a malformed page object
+    let whole_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    }));
+
+    match whole_res {
+        Ok(Ok(whole)) => {
+            let splits: Vec<&str> = whole.split('\x0c').collect();
+            if splits.len() > 1 {
+                let mut out = Vec::with_capacity(splits.len());
+                for (idx, seg) in splits.into_iter().enumerate() {
+                    let cleaned = normalize_document_text(seg);
+                    if !cleaned.is_empty() {
+                        out.push((Some(idx + 1), cleaned));
+                    }
                 }
+                return Ok(out);
             }
-            Ok(out)
+            Ok(paginate_long_plain_text(&normalize_document_text(&whole)))
         }
-        Err(_) => {
-            let whole = pdf_extract::extract_text_from_mem(bytes)
-                .map_err(|e| format!("Failed parsing PDF file: {e}"))?;
-            let cleaned = normalize_whitespace(&whole);
-            if cleaned.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![(Some(1), cleaned)])
-            }
-        }
+        Ok(Err(e)) => Err(format!("Failed parsing PDF file: {e}")),
+        Err(_) => Err(
+            "PDF parser encountered an unsupported embedded font or corrupted stream.".into(),
+        ),
     }
 }
 
@@ -565,27 +649,31 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                "tr" => in_table_row = true,
-                "tab" => out.push('\t'),
-                "br" | "cr" => out.push('\n'),
+                b"tr" => in_table_row = true,
+                b"tab" => out.push('\t'),
+                b"br" | b"cr" => out.push('\n'),
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
-                "tab" => out.push('\t'),
-                "br" | "cr" | "p" => out.push('\n'),
+                b"tab" => out.push('\t'),
+                b"br" | b"cr" | b"p" => out.push('\n'),
                 _ => {}
             },
             Ok(Event::Text(e)) => {
-                out.push_str(&e.xml10_content());
+                if let Ok(t) = e.decode() {
+                    out.push_str(&t);
+                }
             }
             Ok(Event::CData(e)) => {
-                out.push_str(&e.xml10_content());
+                if let Ok(t) = e.decode() {
+                    out.push_str(&t);
+                }
             }
             Ok(Event::GeneralRef(e)) => {
                 if let Ok(Some(ch)) = e.resolve_char_ref() {
                     out.push(ch);
-                } else {
-                    match e.xml10_content().as_ref() {
+                } else if let Ok(name) = e.decode() {
+                    match name.as_ref() {
                         "amp" => out.push('&'),
                         "lt" => out.push('<'),
                         "gt" => out.push('>'),
@@ -596,12 +684,12 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
                 }
             }
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
-                "tc" => out.push_str(" | "),
-                "tr" => {
+                b"tc" => out.push_str(" | "),
+                b"tr" => {
                     in_table_row = false;
                     out.push('\n');
                 }
-                "p" => {
+                b"p" => {
                     if in_table_row {
                         out.push(' ');
                     } else {
@@ -619,19 +707,27 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
-fn normalize_whitespace(raw: &str) -> String {
+/// Cleans PDF/DOCX artifacts: strips control bytes, converts multi-space table column gaps into
+/// readable ` | ` separators, and collapses Table-of-Contents dot leaders (`.........` / `. . . .`)
+/// so leader dots do not blow up BERT WordPiece token counts.
+fn normalize_document_text(raw: &str) -> String {
     let mut lines = Vec::new();
     let mut prev_blank = false;
 
-    for line in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
-        let trimmed = line.trim_end();
-        if trimmed.trim().is_empty() {
+    for raw_line in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let filtered: String = raw_line
+            .chars()
+            .filter(|&c| c == '\t' || (!c.is_control() && c != '\u{FFFD}'))
+            .collect();
+
+        let cleaned_line = clean_line_leaders_and_columns(filtered.trim());
+        if cleaned_line.is_empty() {
             if !prev_blank && !lines.is_empty() {
                 lines.push(String::new());
                 prev_blank = true;
             }
         } else {
-            lines.push(trimmed.to_string());
+            lines.push(cleaned_line);
             prev_blank = false;
         }
     }
@@ -639,7 +735,152 @@ fn normalize_whitespace(raw: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-// ---------------- 3. STRUCTURE-AWARE OVERLAPPING CHUNKER ----------------
+fn clean_line_leaders_and_columns(line: &str) -> String {
+    if line.is_empty() {
+        return String::new();
+    }
+
+    // 1. Convert tabs and wide PDF column gaps (3+ spaces) into ` | ` table dividers
+    let mut col_norm = String::with_capacity(line.len());
+    let mut space_run = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            space_run = 0;
+            col_norm.push_str(" | ");
+        } else if ch == ' ' {
+            space_run += 1;
+        } else {
+            if space_run >= 3 {
+                col_norm.push_str(" | ");
+            } else if space_run > 0 {
+                col_norm.push(' ');
+            }
+            space_run = 0;
+            col_norm.push(ch);
+        }
+    }
+
+    // 2. Collapse spaced dot leaders (`. . . . .`) common in 20-30 page PDF Tables of Contents
+    let mut collapsed = col_norm;
+    while collapsed.contains(". . . .") {
+        collapsed = collapsed.replace(". . . .", "...");
+    }
+
+    // 3. Cap runs of repeated leader punctuation (`......`, `______`, `------`, `======`) to 3 chars
+    let mut out = String::with_capacity(collapsed.len());
+    let mut last_punct: Option<char> = None;
+    let mut punct_run = 0usize;
+
+    for ch in collapsed.chars() {
+        if matches!(ch, '.' | '_' | '-' | '=' | '*' | '·' | '…') {
+            if last_punct == Some(ch) {
+                punct_run += 1;
+            } else {
+                last_punct = Some(ch);
+                punct_run = 1;
+            }
+            if punct_run <= 3 {
+                out.push(ch);
+            }
+        } else {
+            last_punct = None;
+            punct_run = 0;
+            out.push(ch);
+        }
+    }
+
+    out.trim().to_string()
+}
+
+fn build_document_outline(pages: &[(Option<usize>, String)]) -> Vec<String> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+
+    let step = (pages.len() / 24).max(1);
+    let mut outline = Vec::new();
+
+    for (idx, (page_no, text)) in pages.iter().enumerate() {
+        let heading = text
+            .lines()
+            .map(str::trim)
+            .find(|l| {
+                let len = l.chars().count();
+                (4..=90).contains(&len)
+                    && l.chars().any(|c| c.is_alphabetic())
+                    && !l.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
+            });
+
+        let is_likely_section_header = heading
+            .map(|h| {
+                h.starts_with('#')
+                    || (!h.ends_with('.') && h.chars().count() <= 68)
+            })
+            .unwrap_or(false);
+
+        if (idx % step == 0 || is_likely_section_header) && outline.len() < 28 {
+            if let Some(h) = heading {
+                let preview: String = h.chars().take(72).collect();
+                let entry = match page_no {
+                    Some(p) => format!("p.{p}: {preview}"),
+                    None => preview,
+                };
+                if !outline.contains(&entry) {
+                    outline.push(entry);
+                }
+            }
+        }
+    }
+
+    outline
+}
+
+// ---------------- 3. TOKEN-SAFE STRUCTURE-AWARE CHUNKER ----------------
+
+/// Conservative WordPiece token estimator for BERT/BGE models: accounts for alphanumeric runs,
+/// 2-digit number splits, individual punctuation tokens, and Unicode symbols.
+fn estimate_bert_tokens(s: &str) -> usize {
+    let mut tokens = 6usize; // [CLS], [SEP], and safety margin
+    let mut alpha_run = 0usize;
+    let mut digit_run = 0usize;
+
+    let flush = |a: &mut usize, d: &mut usize, tok: &mut usize| {
+        if *a > 0 {
+            *tok += (*a + 2) / 3;
+            *a = 0;
+        }
+        if *d > 0 {
+            *tok += (*d + 1) / 2;
+            *d = 0;
+        }
+    };
+
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            if digit_run > 0 {
+                tokens += (digit_run + 1) / 2;
+                digit_run = 0;
+            }
+            alpha_run += 1;
+        } else if ch.is_ascii_digit() {
+            if alpha_run > 0 {
+                tokens += (alpha_run + 2) / 3;
+                alpha_run = 0;
+            }
+            digit_run += 1;
+        } else if ch.is_whitespace() {
+            flush(&mut alpha_run, &mut digit_run, &mut tokens);
+        } else if ch.is_ascii_punctuation() {
+            flush(&mut alpha_run, &mut digit_run, &mut tokens);
+            tokens += 1;
+        } else {
+            flush(&mut alpha_run, &mut digit_run, &mut tokens);
+            tokens += 2;
+        }
+    }
+    flush(&mut alpha_run, &mut digit_run, &mut tokens);
+    tokens
+}
 
 fn build_overlapping_chunks(
     doc_id: &str,
@@ -649,6 +890,13 @@ fn build_overlapping_chunks(
     let mut chunks = Vec::new();
     let mut chunk_index = 0usize;
 
+    let header_overhead = estimate_bert_tokens(&format_chunk_for_embedding(
+        file_name,
+        Some(999),
+        "",
+    ));
+    let token_budget = CHUNK_MAX_EST_TOKENS.saturating_sub(header_overhead).max(180);
+
     for (page_num, text) in pages {
         let chars: Vec<char> = text.chars().collect();
         if chars.is_empty() {
@@ -657,11 +905,13 @@ fn build_overlapping_chunks(
 
         let mut start = 0usize;
         while start < chars.len() {
-            let max_end = (start + CHUNK_TARGET_CHARS).min(chars.len());
-            let end = if max_end == chars.len() {
-                max_end
+            let char_cap_end = (start + CHUNK_MAX_CHARS).min(chars.len());
+            let token_safe_max = find_token_safe_limit(&chars, start, char_cap_end, token_budget);
+
+            let end = if token_safe_max == chars.len() {
+                token_safe_max
             } else {
-                find_natural_break(&chars, start, max_end)
+                find_natural_break(&chars, start, token_safe_max)
             };
 
             let slice: String = chars[start..end].iter().collect();
@@ -681,7 +931,9 @@ fn build_overlapping_chunks(
                 break;
             }
 
-            let next_start = end.saturating_sub(CHUNK_OVERLAP_CHARS);
+            let span = end.saturating_sub(start);
+            let overlap = CHUNK_OVERLAP_CHARS.min(span / 3);
+            let next_start = end.saturating_sub(overlap);
             start = if next_start <= start {
                 end
             } else {
@@ -693,31 +945,60 @@ fn build_overlapping_chunks(
     chunks
 }
 
-fn find_natural_break(chars: &[char], start: usize, max_end: usize) -> usize {
-    let min_break = start + (CHUNK_TARGET_CHARS / 2);
-    if max_end <= min_break {
-        return max_end;
+fn find_token_safe_limit(
+    chars: &[char],
+    start: usize,
+    initial_end: usize,
+    max_tokens: usize,
+) -> usize {
+    let candidate: String = chars[start..initial_end].iter().collect();
+    if estimate_bert_tokens(&candidate) <= max_tokens {
+        return initial_end;
     }
 
-    // 1. Prefer paragraph break (\n\n)
+    // Binary search largest prefix within `max_tokens` (handles dense numeric tables / CSVs)
+    let mut lo = (start + 80).min(initial_end);
+    let mut hi = initial_end;
+    let mut best = lo;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let sub: String = chars[start..mid].iter().collect();
+        if estimate_bert_tokens(&sub) <= max_tokens {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best.max((start + 64).min(initial_end))
+}
+
+fn find_natural_break(chars: &[char], start: usize, max_end: usize) -> usize {
+    let span = max_end.saturating_sub(start);
+    if span < 120 {
+        return max_end;
+    }
+    let min_break = start + (span / 2);
+
     for i in (min_break..max_end).rev() {
         if chars[i] == '\n' && i > start && chars[i - 1] == '\n' {
             return i + 1;
         }
     }
-    // 2. Prefer single line break (\n)
     for i in (min_break..max_end).rev() {
         if chars[i] == '\n' {
             return i + 1;
         }
     }
-    // 3. Prefer sentence boundary (. ? ! followed by space)
     for i in (min_break..max_end).rev() {
         if chars[i].is_whitespace() && i > start && matches!(chars[i - 1], '.' | '?' | '!') {
             return i + 1;
         }
     }
-    // 4. Fallback to whitespace boundary
     for i in (min_break..max_end).rev() {
         if chars[i].is_whitespace() {
             return i + 1;
@@ -742,17 +1023,91 @@ fn align_forward_word_boundary(chars: &[char], pos: usize, limit: usize) -> usiz
     }
 }
 
-// ---------------- 4. LOCAL LLAMA-SERVER EMBEDDING CLIENT ----------------
+// ---------------- 4. SERIALIZED, SELF-HEALING LOCAL EMBEDDING CLIENT ----------------
 
 async fn embed_texts_local(
-    http: &reqwest::Client,
-    embed_port: u16,
+    app: &AppHandle,
+    state: &crate::AppState,
     texts: &[String],
 ) -> Result<Vec<Vec<f32>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
 
+    let _activity = crate::EmbedActivityGuard::new(state);
+    let _serial_lock = state.embed_request_lock.lock().await;
+
+    let mut port = crate::ensure_embedding_sidecar(app, state).await?;
+
+    // Fast path: send full batch (4 token-budgeted chunks)
+    match try_embed_http(&state.http, port, texts).await {
+        Ok(vecs) => {
+            touch_embed_heartbeat(state);
+            return Ok(vecs);
+        }
+        Err(EmbedHttpError::Transport(_)) => {
+            // Sidecar may have exited unexpectedly; restart once and retry batch
+            port = crate::restart_embedding_sidecar(app, state).await?;
+            if let Ok(vecs) = try_embed_http(&state.http, port, texts).await {
+                touch_embed_heartbeat(state);
+                return Ok(vecs);
+            }
+        }
+        Err(EmbedHttpError::ServerStatus(_, _)) => {
+            // Fall through to per-chunk self-healing fallback below
+        }
+    }
+
+    // Self-healing fallback: embed one chunk at a time, progressively clamping if any exotic token run overflows 512
+    let mut out = Vec::with_capacity(texts.len());
+    for text in texts {
+        let mut embedded: Option<Vec<f32>> = None;
+        for cap in [usize::MAX, 700, 460, 280] {
+            let candidate: String = if cap == usize::MAX {
+                text.clone()
+            } else {
+                text.chars().take(cap).collect()
+            };
+            match try_embed_http(&state.http, port, &[candidate]).await {
+                Ok(mut v) if !v.is_empty() => {
+                    embedded = Some(v.swap_remove(0));
+                    break;
+                }
+                Err(EmbedHttpError::Transport(_)) => {
+                    port = crate::restart_embedding_sidecar(app, state).await?;
+                }
+                _ => continue,
+            }
+        }
+
+        match embedded {
+            Some(v) => {
+                touch_embed_heartbeat(state);
+                out.push(v);
+            }
+            None => {
+                return Err(
+                    "Local embedding engine could not process a document chunk after retries."
+                        .into(),
+                )
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn touch_embed_heartbeat(state: &crate::AppState) {
+    if let Ok(mut slot) = state.embed_process.lock() {
+        slot.last_active = Instant::now();
+    }
+}
+
+async fn try_embed_http(
+    http: &reqwest::Client,
+    embed_port: u16,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, EmbedHttpError> {
     let url = format!("http://127.0.0.1:{embed_port}/v1/embeddings");
     let body = json!({
         "input": texts,
@@ -762,34 +1117,32 @@ async fn embed_texts_local(
     let resp = http
         .post(&url)
         .json(&body)
-        .timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(90))
         .send()
         .await
-        .map_err(|e| format!("Local embedding engine request failed: {e}"))?;
+        .map_err(|e| EmbedHttpError::Transport(format!("Embedding request failed: {e}")))?;
 
     if !resp.status().is_success() {
-        let status = resp.status();
+        let code = resp.status().as_u16();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "Local embedding engine returned HTTP {status}: {err_body}"
-        ));
+        return Err(EmbedHttpError::ServerStatus(code, err_body));
     }
 
     let parsed: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid JSON from local embedding engine: {e}"))?;
+        .map_err(|e| EmbedHttpError::Transport(format!("Invalid embedding JSON: {e}")))?;
 
-    let arr = parsed["data"]
-        .as_array()
-        .ok_or_else(|| "Missing `data` array in embedding response.".to_string())?;
+    let arr = parsed["data"].as_array().ok_or_else(|| {
+        EmbedHttpError::ServerStatus(500, "Missing `data` array in embedding response.".into())
+    })?;
 
     let mut ordered: Vec<(usize, Vec<f32>)> = Vec::with_capacity(arr.len());
     for (fallback_idx, item) in arr.iter().enumerate() {
         let idx = item["index"].as_u64().unwrap_or(fallback_idx as u64) as usize;
-        let raw_floats = item["embedding"]
-            .as_array()
-            .ok_or_else(|| "Missing `embedding` float array.".to_string())?;
+        let raw_floats = item["embedding"].as_array().ok_or_else(|| {
+            EmbedHttpError::ServerStatus(500, "Missing `embedding` float array.".into())
+        })?;
 
         let mut vec: Vec<f32> = Vec::with_capacity(raw_floats.len());
         for v in raw_floats {
@@ -817,19 +1170,17 @@ fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
 }
 
-// ---------------- 5. HYBRID SEMANTIC + LEXICAL RAG RETRIEVAL ----------------
+// ---------------- 5. PAGE-DIVERSIFIED HYBRID RAG + PAGE READER ----------------
 
 pub async fn search_thread_documents(
     app: &AppHandle,
-    http: &reqwest::Client,
-    cache: &RagCache,
-    embed_port: u16,
+    state: &crate::AppState,
     thread_id: &str,
     query: &str,
     file_filter: Option<&str>,
     top_k: usize,
 ) -> Result<Vec<RetrievedPassage>, String> {
-    let idx = load_or_init_thread_index(app, cache, thread_id).await?;
+    let idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
     if idx.chunks.is_empty() || idx.embedding_dim == 0 {
         return Ok(Vec::new());
     }
@@ -839,8 +1190,9 @@ pub async fn search_thread_documents(
         return Ok(Vec::new());
     }
 
-    let prefixed_query = format!("{BGE_QUERY_PREFIX}{trimmed_q}");
-    let q_vecs = embed_texts_local(http, embed_port, &[prefixed_query]).await?;
+    let bounded_q: String = trimmed_q.chars().take(600).collect();
+    let prefixed_query = format!("{BGE_QUERY_PREFIX}{bounded_q}");
+    let q_vecs = embed_texts_local(app, state, &[prefixed_query]).await?;
     let Some(q_vec) = q_vecs.first() else {
         return Ok(Vec::new());
     };
@@ -849,10 +1201,30 @@ pub async fn search_thread_documents(
         return Err("Query vector dimension did not match stored thread index.".into());
     }
 
-    let query_terms = tokenize_terms(trimmed_q);
-    let lower_phrase = trimmed_q.to_lowercase();
-    let dim = idx.embedding_dim;
+    let query_terms = tokenize_terms(&bounded_q);
+    let total_n = idx.chunks.len().max(1) as f32;
 
+    // Compute IDF weights across this thread's chunks so specific IDs/numbers/terms outrank boilerplate
+    let lower_chunks: Vec<String> = idx
+        .chunks
+        .iter()
+        .map(|c| c.content.to_lowercase())
+        .collect();
+    let term_idfs: Vec<(String, f32)> = query_terms
+        .into_iter()
+        .map(|term| {
+            let df = lower_chunks
+                .iter()
+                .filter(|c| c.contains(term.as_str()))
+                .count() as f32;
+            let idf = (1.0 + total_n / (1.0 + df)).ln();
+            (term, idf)
+        })
+        .collect();
+    let total_idf: f32 = term_idfs.iter().map(|(_, w)| *w).sum::<f32>().max(1e-6);
+
+    let lower_phrase = bounded_q.to_lowercase();
+    let dim = idx.embedding_dim;
     let mut scored: Vec<(f32, usize)> = Vec::with_capacity(idx.chunks.len());
 
     for (i, chunk) in idx.chunks.iter().enumerate() {
@@ -870,18 +1242,64 @@ pub async fn search_thread_documents(
         }
 
         let dense_sim = dot_product(q_vec, &idx.vectors[start..end]);
-        let lexical_sim = compute_lexical_score(&chunk.content, &query_terms, &lower_phrase);
-        let hybrid_score = 0.78 * dense_sim + 0.22 * lexical_sim;
+        let lexical_sim =
+            compute_idf_lexical_score(&lower_chunks[i], &term_idfs, total_idf, &lower_phrase);
+        let hybrid_score = 0.76 * dense_sim + 0.24 * lexical_sim;
 
         scored.push((hybrid_score, i));
     }
 
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
+    // Page-diversified top-K selection (max 2 chunks per page in first pass for 20-100+ page docs)
     let k = top_k.clamp(1, 12);
-    let mut results = Vec::with_capacity(k);
-    for (score, chunk_pos) in scored.into_iter().take(k) {
+    let mut selected_indices: Vec<(f32, usize)> = Vec::with_capacity(k);
+    let mut per_page_counts: HashMap<(String, Option<usize>), usize> = HashMap::new();
+
+    for &(score, pos) in &scored {
+        if selected_indices.len() >= k {
+            break;
+        }
+        let ch = &idx.chunks[pos];
+        let key = (ch.doc_id.clone(), ch.page_number);
+        let count = per_page_counts.entry(key).or_insert(0);
+        if *count < 2 {
+            *count += 1;
+            selected_indices.push((score, pos));
+        }
+    }
+
+    // Backfill if document only had 1-2 pages
+    if selected_indices.len() < k {
+        for &(score, pos) in &scored {
+            if selected_indices.len() >= k {
+                break;
+            }
+            if !selected_indices.iter().any(|&(_, p)| p == pos) {
+                selected_indices.push((score, pos));
+            }
+        }
+    }
+
+    // Merge immediately adjacent chunks on the same page so split tables recombine cleanly
+    let mut results: Vec<RetrievedPassage> = Vec::with_capacity(selected_indices.len());
+    for (score, chunk_pos) in selected_indices {
         let ch = &idx.chunks[chunk_pos];
+        if let Some(existing) = results.iter_mut().find(|r| {
+            r.file_name == ch.file_name
+                && r.page_number == ch.page_number
+                && (r.chunk_index + 1 == ch.chunk_index || ch.chunk_index + 1 == r.chunk_index)
+        }) {
+            if ch.chunk_index > existing.chunk_index {
+                existing.content = merge_overlapping_texts(&existing.content, &ch.content);
+            } else {
+                existing.content = merge_overlapping_texts(&ch.content, &existing.content);
+                existing.chunk_index = ch.chunk_index;
+            }
+            existing.score = existing.score.max(score);
+            continue;
+        }
+
         results.push(RetrievedPassage {
             file_name: ch.file_name.clone(),
             page_number: ch.page_number,
@@ -892,6 +1310,83 @@ pub async fn search_thread_documents(
     }
 
     Ok(results)
+}
+
+fn merge_overlapping_texts(first: &str, second: &str) -> String {
+    let f_chars: Vec<char> = first.chars().collect();
+    let s_chars: Vec<char> = second.chars().collect();
+    let max_check = f_chars.len().min(s_chars.len()).min(CHUNK_OVERLAP_CHARS + 60);
+
+    for overlap in (24..=max_check).rev() {
+        if f_chars[f_chars.len() - overlap..] == s_chars[..overlap] {
+            let mut combined: String = f_chars.into_iter().collect();
+            let rest: String = s_chars[overlap..].iter().collect();
+            combined.push_str(&rest);
+            return combined;
+        }
+    }
+    format!("{first}\n{second}")
+}
+
+/// Reads full contiguous pages (`start_page..=end_page`, 1-based) from a multi-page document.
+pub async fn read_document_pages(
+    app: &AppHandle,
+    cache: &RagCache,
+    thread_id: &str,
+    file_name: &str,
+    start_page: usize,
+    end_page: usize,
+) -> Result<Value, String> {
+    let idx = load_or_init_thread_index(app, cache, thread_id).await?;
+    let needle = file_name.trim().to_lowercase();
+
+    let Some(doc) = idx
+        .documents
+        .iter()
+        .find(|d| {
+            needle.is_empty()
+                || d.file_name.to_lowercase().contains(&needle)
+                || d.doc_id.eq_ignore_ascii_case(&needle)
+        })
+        .cloned()
+    else {
+        return Ok(json!({
+            "error": format!("No indexed document matching '{file_name}' in this chat.")
+        }));
+    };
+
+    let p_start = start_page.max(1);
+    let p_end = end_page.max(p_start).min(p_start + 3); // Max 4 full pages per call
+
+    let mut pages_out = Vec::new();
+    for page_no in p_start..=p_end {
+        let page_chunks: Vec<&DocumentChunk> = idx
+            .chunks
+            .iter()
+            .filter(|c| c.doc_id == doc.doc_id && c.page_number == Some(page_no))
+            .collect();
+
+        if page_chunks.is_empty() {
+            continue;
+        }
+
+        let mut merged = page_chunks[0].content.clone();
+        for next in page_chunks.iter().skip(1) {
+            merged = merge_overlapping_texts(&merged, &next.content);
+        }
+
+        pages_out.push(json!({
+            "page_number": page_no,
+            "content": merged
+        }));
+    }
+
+    Ok(json!({
+        "file_name": doc.file_name,
+        "total_pages": doc.page_count,
+        "requested_range": [p_start, p_end],
+        "pages": pages_out
+    }))
 }
 
 pub async fn read_sequential_chunks(
@@ -945,25 +1440,30 @@ pub async fn read_sequential_chunks(
 
 fn tokenize_terms(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.')
         .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
         .filter(|t| t.len() >= 2 && seen.insert(t.clone()))
         .collect()
 }
 
-fn compute_lexical_score(content: &str, query_terms: &[String], lower_phrase: &str) -> f32 {
-    if query_terms.is_empty() {
+fn compute_idf_lexical_score(
+    lower_content: &str,
+    term_idfs: &[(String, f32)],
+    total_idf: f32,
+    lower_phrase: &str,
+) -> f32 {
+    if term_idfs.is_empty() {
         return 0.0;
     }
-    let lower = content.to_lowercase();
-    let matched = query_terms
+    let matched_idf: f32 = term_idfs
         .iter()
-        .filter(|term| lower.contains(term.as_str()))
-        .count();
+        .filter(|(term, _)| lower_content.contains(term.as_str()))
+        .map(|(_, idf)| *idf)
+        .sum();
 
-    let coverage = matched as f32 / query_terms.len() as f32;
-    let phrase_bonus = if lower_phrase.len() >= 5 && lower.contains(lower_phrase) {
-        0.25
+    let coverage = matched_idf / total_idf;
+    let phrase_bonus = if lower_phrase.len() >= 5 && lower_content.contains(lower_phrase) {
+        0.22
     } else {
         0.0
     };
