@@ -11,12 +11,13 @@
   },
   
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
         "title": "Local AI Desk",
-        "width": 1024,
-        "height": 740,
+        "width": 1100,
+        "height": 760,
         "minWidth": 720,
         "minHeight": 560
       }
