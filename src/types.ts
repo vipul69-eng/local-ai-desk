@@ -91,3 +91,22 @@ export interface TimerUpdatePayload {
   remaining_secs: number;
   done: boolean;
 }
+
+export interface IndexedDocument {
+  docId: string;
+  fileName: string;
+  sha256: string;
+  pageCount: number;
+  chunkCount: number;
+  totalChars: number;
+  addedAt: string;
+}
+
+export interface RagProgressPayload {
+  threadId: string;
+  fileName: string;
+  stage: "parsing" | "embedding" | "ready" | "error";
+  completedChunks: number;
+  totalChunks: number;
+  message?: string | null;
+}
