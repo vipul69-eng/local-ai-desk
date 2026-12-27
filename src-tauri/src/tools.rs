@@ -436,6 +436,22 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value>
         }));
     }
 
+    tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_pdf_page_visually",
+                "description": "Render a specific 1-based page of an indexed PDF as an image and run high-resolution OCR/table extraction so you can visually inspect charts, diagrams, photos, formulas, or complex tables on that page.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_name": { "type": "string", "description": "PDF file name or doc_id." },
+                        "page_number": { "type": "integer", "description": "1-based page number to inspect visually." }
+                    },
+                    "required": ["file_name", "page_number"]
+                }
+            }
+        }));
+
     tools
 }
 
@@ -575,6 +591,34 @@ pub async fn execute_tool(
             match crate::rag::ingest_file_from_path(app, state, thread_id, path).await {
                 Ok(doc) => json!({ "status": "indexed", "document": doc }).to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
+            }
+        }
+
+        "inspect_pdf_page_visually" => {
+            let file_name = args["file_name"].as_str().unwrap_or("");
+            let page_no = args["page_number"].as_u64().unwrap_or(1) as usize;
+            match crate::rag::inspect_pdf_page_visually(
+                app,
+                &state.rag_cache,
+                thread_id,
+                file_name,
+                page_no,
+            )
+            .await
+            {
+                Ok((ocr_md, jpeg_bytes)) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+                    let data_url = format!("data:image/jpeg;base64,{b64}");
+                    let payload = json!({
+                        "status": "rendered",
+                        "file_name": file_name,
+                        "page_number": page_no,
+                        "ocr_markdown": ocr_md
+                    })
+                    .to_string();
+                    (payload, Some(data_url))
+                }
+                Err(e) => (json!({ "error": e }).to_string(), None),
             }
         }
         "search_documents" => {
