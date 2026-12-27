@@ -16,13 +16,12 @@ use tauri_plugin_shell::ShellExt;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
-use tools::ResearchBlock;
 
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
 const IDLE_UNLOAD_SECS: u64 = 180;
 const CHUNK_TIMEOUT_SECS: u64 = 30;
-const MAX_TOOL_ROUNDS: usize = 4;
+const MAX_TOOL_ROUNDS: usize = 5;
 const MIN_CONTEXT_WINDOW: u32 = 16384;
 const MAX_HISTORY_MESSAGES: usize = 20;
 
@@ -118,22 +117,8 @@ struct ToolCallAccum {
     arguments: String,
 }
 
-#[derive(Default)]
-pub struct SessionMemory {
-    pub research_blocks: VecDeque<ResearchBlock>,
-}
-
-impl SessionMemory {
-    fn record_research(&mut self, query: String, summary: String) {
-        self.research_blocks
-            .retain(|b| !b.query.eq_ignore_ascii_case(&query));
-        if self.research_blocks.len() >= 4 {
-            self.research_blocks.pop_front();
-        }
-        self.research_blocks.push_back(ResearchBlock { query, summary });
-    }
-}
-
+/// Strips internal model control-token blocks (`<|channel>...<channel|>`, `<|tool_call>...<tool_call|>`)
+/// from streamed assistant text so protocol tokens do not leak into the chat UI.
 #[derive(Default)]
 struct ContentSanitizer {
     buf: String,
@@ -225,7 +210,6 @@ pub struct ProcessSlot {
 
 pub struct AppState {
     pub process: Arc<StdMutex<ProcessSlot>>,
-    pub session_memories: Arc<StdMutex<HashMap<String, SessionMemory>>>,
     pub start_lock: Arc<AsyncMutex<()>>,
     pub is_downloading: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
@@ -919,47 +903,13 @@ async fn stop_chat_stream(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_lists_and_notes(app: AppHandle) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::get_lists_and_notes_snapshot(&app).await
+async fn get_searxng_url(app: AppHandle) -> Result<Option<String>, String> {
+    Ok(tools::load_assistant_config(&app).await.searxng_url)
 }
 
 #[tauri::command]
-async fn add_user_task(
-    app: AppHandle,
-    task: String,
-    category: String,
-) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::ui_add_task(&app, &task, &category).await
-}
-
-#[tauri::command]
-async fn toggle_user_task(app: AppHandle, id: u64) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::ui_toggle_task(&app, id).await
-}
-
-#[tauri::command]
-async fn delete_user_task(app: AppHandle, id: u64) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::ui_delete_task(&app, id).await
-}
-
-#[tauri::command]
-async fn clear_completed_user_tasks(
-    app: AppHandle,
-) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::ui_clear_completed_tasks(&app).await
-}
-
-#[tauri::command]
-async fn add_user_note(
-    app: AppHandle,
-    content: String,
-) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::ui_add_note(&app, &content).await
-}
-
-#[tauri::command]
-async fn delete_user_note(app: AppHandle, id: u64) -> Result<tools::ListsAndNotesSnapshot, String> {
-    tools::ui_delete_note(&app, id).await
+async fn set_searxng_url(app: AppHandle, url: Option<String>) -> Result<String, String> {
+    tools::save_searxng_url(&app, url).await
 }
 
 #[tauri::command]
@@ -993,29 +943,12 @@ async fn rename_chat_thread(
 }
 
 #[tauri::command]
-async fn delete_chat_thread(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    thread_id: String,
-) -> Result<(), String> {
-    if let Ok(mut map) = state.session_memories.lock() {
-        map.remove(&thread_id);
-    }
+async fn delete_chat_thread(app: AppHandle, thread_id: String) -> Result<(), String> {
     threads::delete_thread(&app, &thread_id).await
 }
 
 #[tauri::command]
-async fn clear_chat_memory(
-    state: State<'_, AppState>,
-    thread_id: Option<String>,
-) -> Result<(), String> {
-    if let Ok(mut map) = state.session_memories.lock() {
-        if let Some(id) = thread_id {
-            map.remove(&id);
-        } else {
-            map.clear();
-        }
-    }
+async fn clear_chat_memory(_thread_id: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
@@ -1024,7 +957,7 @@ async fn send_chat_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
-    thread_id: String,
+    _thread_id: String,
     messages: Vec<ChatMessage>,
     allow_online_tools: bool,
     response_style: Option<String>,
@@ -1037,12 +970,6 @@ async fn send_chat_stream(
         return Err("Message cannot be empty.".into());
     }
 
-    if clean_history.len() == 1 {
-        if let Ok(mut map) = state.session_memories.lock() {
-            map.remove(&thread_id);
-        }
-    }
-
     let profile = resolve_profile(&app, &state.http).await?;
     let port = start_sidecar_and_wait(&app, &state, &profile).await?;
 
@@ -1052,87 +979,14 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
-    let existing_research: Vec<ResearchBlock> = state
-        .session_memories
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&thread_id)
-                .map(|m| m.research_blocks.iter().cloned().collect())
-        })
-        .unwrap_or_default();
-
-    // Let the LLM router decide across any domain whether live web search is needed
-    if allow_online_tools {
-        if let Some(routed) =
-            tools::route_search_with_llm(&state.http, port, &clean_history, &existing_research).await
-        {
-            if state.chat_cancel.load(Ordering::SeqCst) {
-                let _ = app.emit(
-                    "chat-stream",
-                    ChatStreamPayload {
-                        request_id,
-                        delta: String::new(),
-                        done: true,
-                        error: None,
-                    },
-                );
-                return Ok(());
-            }
-
-            let step_id = "auto_web_prefetch".to_string();
-            let args_val = serde_json::json!({ "query": routed.query });
-
-            let _ = app.emit(
-                "chat-tool-activity",
-                ToolActivityPayload {
-                    request_id: request_id.clone(),
-                    step_id: step_id.clone(),
-                    label: tools::friendly_tool_label("web_search", &args_val, false),
-                    status: "running".into(),
-                },
-            );
-
-            let live_summary =
-                tools::run_web_search(&state.http, &routed.query, routed.entity.as_deref()).await;
-
-            let _ = app.emit(
-                "chat-tool-activity",
-                ToolActivityPayload {
-                    request_id: request_id.clone(),
-                    step_id,
-                    label: tools::friendly_tool_label("web_search", &args_val, true),
-                    status: "done".into(),
-                },
-            );
-
-            if let Ok(mut map) = state.session_memories.lock() {
-                map.entry(thread_id.clone())
-                    .or_default()
-                    .record_research(routed.query, live_summary);
-            }
-        }
-    }
-
-    let updated_research: Vec<ResearchBlock> = state
-        .session_memories
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&thread_id)
-                .map(|m| m.research_blocks.iter().cloned().collect())
-        })
-        .unwrap_or_default();
-
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let tool_defs = tools::tool_definitions(allow_online_tools);
 
-    let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(clean_history.len() + 6);
+    let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(clean_history.len() + 8);
     api_messages.push(serde_json::json!({
         "role": "system",
         "content": tools::build_system_prompt(
             allow_online_tools,
-            &updated_research,
             response_style.as_deref(),
             language.as_deref(),
             user_name.as_deref(),
@@ -1167,14 +1021,14 @@ async fn send_chat_stream(
                 "tools": tool_defs,
                 "tool_choice": "auto",
                 "stream": true,
-                "temperature": 0.3,
+                "temperature": 0.15,
                 "top_p": 0.95
             })
         } else {
             serde_json::json!({
                 "messages": api_messages,
                 "stream": true,
-                "temperature": 0.4,
+                "temperature": 0.3,
                 "top_p": 0.95
             })
         };
@@ -1311,13 +1165,12 @@ async fn send_chat_stream(
             let parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
                 .unwrap_or_else(|_| serde_json::json!({}));
 
-            let normalized_args_str = parsed_args.to_string();
             assistant_tool_calls.push(serde_json::json!({
                 "id": unique_id,
                 "type": "function",
                 "function": {
                     "name": accum.name,
-                    "arguments": normalized_args_str
+                    "arguments": parsed_args.to_string()
                 }
             }));
             resolved_calls.push((unique_id, accum.name, parsed_args));
@@ -1354,22 +1207,6 @@ async fn send_chat_stream(
             );
 
             let tool_output = tools::execute_tool(&app, &state.http, &fn_name, &args_val).await;
-
-            if matches!(fn_name.as_str(), "web_search" | "search_reference" | "get_latest_news") {
-                let q = args_val["query"]
-                    .as_str()
-                    .or_else(|| args_val["topic"].as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !q.is_empty() {
-                    if let Ok(mut map) = state.session_memories.lock() {
-                        map.entry(thread_id.clone())
-                            .or_default()
-                            .record_research(q, tool_output.clone());
-                    }
-                }
-            }
 
             let _ = app.emit(
                 "chat-tool-activity",
@@ -1419,7 +1256,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CraftGPTDesktop/0.7.0")
+        .user_agent("CraftGPTDesktop/0.8.0")
         .build()
         .expect("Failed to construct HTTP client");
 
@@ -1431,7 +1268,6 @@ pub fn build_app() -> tauri::App {
         recent_logs: VecDeque::with_capacity(30),
         last_error: None,
     }));
-    let session_memories = Arc::new(StdMutex::new(HashMap::new()));
     let active_streams = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
@@ -1441,7 +1277,6 @@ pub fn build_app() -> tauri::App {
 
     let app_state = AppState {
         process,
-        session_memories,
         start_lock: Arc::new(AsyncMutex::new(())),
         is_downloading: Arc::new(AtomicBool::new(false)),
         download_cancel: Arc::new(AtomicBool::new(false)),
@@ -1510,18 +1345,13 @@ pub fn build_app() -> tauri::App {
             send_chat_stream,
             stop_chat_stream,
             clear_chat_memory,
+            get_searxng_url,
+            set_searxng_url,
             list_chat_threads,
             load_chat_thread,
             save_chat_thread,
             rename_chat_thread,
-            delete_chat_thread,
-            get_lists_and_notes,
-            add_user_task,
-            toggle_user_task,
-            delete_user_task,
-            clear_completed_user_tasks,
-            add_user_note,
-            delete_user_note
+            delete_chat_thread
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
