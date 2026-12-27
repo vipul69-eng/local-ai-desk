@@ -565,31 +565,27 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"tr" => in_table_row = true,
-                b"tab" => out.push('\t'),
-                b"br" | b"cr" => out.push('\n'),
+                "tr" => in_table_row = true,
+                "tab" => out.push('\t'),
+                "br" | "cr" => out.push('\n'),
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
-                b"tab" => out.push('\t'),
-                b"br" | b"cr" | b"p" => out.push('\n'),
+                "tab" => out.push('\t'),
+                "br" | "cr" | "p" => out.push('\n'),
                 _ => {}
             },
             Ok(Event::Text(e)) => {
-                if let Ok(t) = e.decode() {
-                    out.push_str(&t);
-                }
+                out.push_str(&e.xml10_content());
             }
             Ok(Event::CData(e)) => {
-                if let Ok(t) = e.decode() {
-                    out.push_str(&t);
-                }
+                out.push_str(&e.xml10_content());
             }
             Ok(Event::GeneralRef(e)) => {
                 if let Ok(Some(ch)) = e.resolve_char_ref() {
                     out.push(ch);
-                } else if let Ok(name) = e.decode() {
-                    match name.as_ref() {
+                } else {
+                    match e.xml10_content().as_ref() {
                         "amp" => out.push('&'),
                         "lt" => out.push('<'),
                         "gt" => out.push('>'),
@@ -600,12 +596,12 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
                 }
             }
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
-                b"tc" => out.push_str(" | "),
-                b"tr" => {
+                "tc" => out.push_str(" | "),
+                "tr" => {
                     in_table_row = false;
                     out.push('\n');
                 }
-                b"p" => {
+                "p" => {
                     if in_table_row {
                         out.push(' ');
                     } else {
