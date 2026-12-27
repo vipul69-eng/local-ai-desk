@@ -110,3 +110,14 @@ export interface RagProgressPayload {
   totalChunks: number;
   message?: string | null;
 }
+
+export interface IndexedDocument {
+  docId: string;
+  fileName: string;
+  sha256: string;
+  pageCount: number;
+  chunkCount: number;
+  totalChars: number;
+  addedAt: string;
+  outline?: string[];
+}
