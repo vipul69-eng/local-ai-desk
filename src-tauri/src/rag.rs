@@ -264,6 +264,11 @@ pub async fn remove_document(
     if idx.chunks.is_empty() {
         idx.embedding_dim = 0;
     }
+    
+    if let Ok(dir) = thread_rag_dir(app, thread_id) { 
+        let _ = fs::remove_file(dir.join("blobs").join(format!("{}.pdf", target_doc.doc_id)))
+            .await; 
+    }
 
     persist_thread_index(app, cache, thread_id, &idx).await?;
     Ok(idx.documents)
@@ -353,14 +358,18 @@ pub async fn ingest_bytes(
 
     emit_progress(app, thread_id, file_name, "parsing", 0, 0, None);
 
+    let app_for_parse = app.clone();
+    let tid_for_parse = thread_id.to_string();
     let name_owned = file_name.to_string();
-    let pages = tokio::task::spawn_blocking(move || extract_document_pages(&name_owned, &bytes))
-        .await
-        .map_err(|e| format!("Document parser worker failed: {e}"))?
-        .map_err(|err| {
-            emit_progress(app, thread_id, file_name, "error", 0, 0, Some(err.clone()));
-            err
-        })?;
+    let pages = tokio::task::spawn_blocking(move || {
+        extract_document_pages(&app_for_parse, &tid_for_parse, &name_owned, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Document parser worker failed: {e}"))?
+    .map_err(|err| {
+        emit_progress(app, thread_id, file_name, "error", 0, 0, Some(err.clone()));
+        err
+    })?;
 
     let total_chars: usize = pages.iter().map(|(_, t)| t.chars().count()).sum();
     if total_chars == 0 {
@@ -372,6 +381,14 @@ pub async fn ingest_bytes(
     }
 
     let doc_id = format!("doc_{}", &sha256[..12]);
+    let is_pdf = file_name.to_ascii_lowercase().ends_with(".pdf");
+    if is_pdf {
+        if let Ok(dir) = thread_rag_dir(app, thread_id) {
+            let blobs_dir = dir.join("blobs");
+            let _ = fs::create_dir_all(&blobs_dir).await;
+            let _ = fs::write(blobs_dir.join(format!("{doc_id}.pdf")), &bytes).await;
+        }
+    }
     let outline = build_document_outline(&pages);
     let raw_chunks = build_overlapping_chunks(&doc_id, file_name, &pages);
     if raw_chunks.is_empty() {
@@ -503,6 +520,8 @@ fn emit_progress(
 }
 
 fn extract_document_pages(
+    app: &AppHandle,
+    thread_id: &str,
     file_name: &str,
     bytes: &[u8],
 ) -> Result<Vec<(Option<usize>, String)>, String> {
@@ -513,9 +532,25 @@ fn extract_document_pages(
         .to_ascii_lowercase();
 
     match ext.as_str() {
-        "pdf" => extract_pdf_pages(bytes),
+        "pdf" => extract_pdf_pages_with_ocr(app, thread_id, file_name, bytes),
+        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp" => {
+            emit_progress(app, thread_id, file_name, "ocr", 0, 1, None);
+            let text = crate::ocr::ocr_image_bytes_to_markdown(bytes)?;
+            let cleaned = normalize_document_text(&text);
+            emit_progress(app, thread_id, file_name, "ocr", 1, 1, None);
+            if cleaned.is_empty() {
+                // Keep a placeholder chunk so visual-only images (photos/diagrams without text)
+                // still register cleanly without blocking chat
+                Ok(vec![(
+                    Some(1),
+                    format!("[Visual image attached: {file_name} — no printed text detected by OCR]"),
+                )])
+            } else {
+                Ok(vec![(Some(1), cleaned)])
+            }
+        }
         "docx" => {
-            let text = extract_docx_text(bytes)?;
+            let text = extract_docx_text_and_images(bytes)?;
             Ok(paginate_long_plain_text(&normalize_document_text(&text)))
         }
         "html" | "htm" => {
@@ -534,11 +569,75 @@ fn extract_document_pages(
                 valid_utf8,
             ))),
             Err(_) => Err(format!(
-                "Unsupported binary file '.{ext}'. Supported formats: PDF, DOCX, HTML, MD, CSV, JSON, TXT, and source code."
+                "Unsupported binary file '.{ext}'. Supported: PDF, DOCX, PNG/JPG/WEBP/HEIC/TIFF/BMP, HTML, MD, CSV, JSON, TXT, and code."
             )),
         },
     }
 }
+
+/// Hybrid PDF extractor: extracts selectable text fast per page, and automatically runs
+/// native OS OCR + spatial table reconstruction on any scanned/image-only page (< 55 chars)
+/// or if the PDF text layer fails completely.
+fn extract_pdf_pages_with_ocr(
+    app: &AppHandle,
+    thread_id: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<Vec<(Option<usize>, String)>, String> {
+    let native_page_count = crate::ocr::pdf_page_count(bytes);
+
+    let extracted_pages: Vec<String> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem_by_pages(bytes)
+    }))
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
+
+    let total_pages = native_page_count.max(extracted_pages.len());
+    if total_pages == 0 {
+        let whole = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pdf_extract::extract_text_from_mem(bytes)
+        }))
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+        return Ok(paginate_long_plain_text(&normalize_document_text(&whole)));
+    }
+
+    let mut out = Vec::with_capacity(total_pages);
+
+    for page_idx in 0..total_pages {
+        let raw_text = extracted_pages.get(page_idx).map(String::as_str).unwrap_or("");
+        let cleaned_text = normalize_document_text(raw_text);
+        let non_ws_len = cleaned_text.chars().filter(|c| !c.is_whitespace()).count();
+
+        // If selectable text is missing or sparse (scanned page / slide bitmap / screenshot table),
+        // run native OS OCR + spatial table reconstruction automatically.
+        let final_page_text = if non_ws_len < 55 && native_page_count > page_idx {
+            emit_progress(app, thread_id, file_name, "ocr", page_idx + 1, total_pages, None);
+            match crate::ocr::ocr_pdf_page_to_markdown(bytes, page_idx) {
+                Ok(ocr_md) => {
+                    let ocr_clean = normalize_document_text(&ocr_md);
+                    if ocr_clean.chars().count() > cleaned_text.chars().count() {
+                        ocr_clean
+                    } else {
+                        cleaned_text
+                    }
+                }
+                Err(_) => cleaned_text,
+            }
+        } else {
+            cleaned_text
+        };
+
+        if !final_page_text.is_empty() {
+            out.push((Some(page_idx + 1), final_page_text));
+        }
+    }
+
+    Ok(out)
+}
+
 
 /// Splits long non-PDF documents (e.g. 30-page DOCX or Markdown files) into logical ~2,800-char
 /// sections so `page_count`, outlines, and `read_document_pages` work uniformly across all formats.
@@ -705,6 +804,58 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
     }
 
     Ok(out)
+}
+
+fn extract_docx_text_and_images(bytes: &[u8]) -> Result<String, String> {
+    let mut combined = extract_docx_text(bytes)?;
+
+    // Also run local OCR on embedded images inside word/media/* (> 8 KB to skip tiny icons)
+    let cursor = Cursor::new(bytes);
+    if let Ok(mut archive) = zip::ZipArchive::new(cursor) {
+        let media_names: Vec<String> = (0..archive.len())
+            .filter_map(|i| {
+                let entry = archive.by_index(i).ok()?;
+                let name = entry.name().to_string();
+                let low = name.to_ascii_lowercase();
+                if low.starts_with("word/media/")
+                    && (low.ends_with(".png")
+                        || low.ends_with(".jpg")
+                        || low.ends_with(".jpeg")
+                        || low.ends_with(".webp")
+                        || low.ends_with(".bmp")
+                        || low.ends_with(".tif")
+                        || low.ends_with(".tiff"))
+                    && entry.size() >= 8_192
+                    && entry.size() <= 15 * 1024 * 1024
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .take(16)
+            .collect();
+
+        for media_path in media_names {
+            if let Ok(mut entry) = archive.by_name(&media_path) {
+                let mut img_bytes = Vec::new();
+                if entry.read_to_end(&mut img_bytes).is_ok() {
+                    if let Ok(ocr_md) = crate::ocr::ocr_image_bytes_to_markdown(&img_bytes) {
+                        let clean = ocr_md.trim();
+                        if clean.len() >= 15 {
+                            let short = Path::new(&media_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&media_path);
+                            combined.push_str(&format!("\n\n[Embedded Image: {short}]\n{clean}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(combined)
 }
 
 /// Cleans PDF/DOCX artifacts: strips control bytes, converts multi-space table column gaps into
@@ -1468,4 +1619,48 @@ fn compute_idf_lexical_score(
         0.0
     };
     (coverage + phrase_bonus).min(1.0)
+}
+
+/// Renders a specific 1-based page of an indexed PDF to a resized JPEG + runs fresh OCR/table extraction
+/// so Gemma 4 E2B can visually inspect charts, diagrams, and complex visual layouts.
+pub async fn inspect_pdf_page_visually(
+    app: &AppHandle,
+    cache: &RagCache,
+    thread_id: &str,
+    file_name: &str,
+    page_number_one_based: usize,
+) -> Result<(String, Vec<u8>), String> {
+    let idx = load_or_init_thread_index(app, cache, thread_id).await?;
+    let needle = file_name.trim().to_lowercase();
+
+    let doc = idx
+        .documents
+        .iter()
+        .find(|d| {
+            needle.is_empty()
+                || d.file_name.to_lowercase().contains(&needle)
+                || d.doc_id.eq_ignore_ascii_case(&needle)
+        })
+        .cloned()
+        .ok_or_else(|| format!("No indexed PDF matching '{file_name}' found in this chat."))?;
+
+    let blob_path = thread_rag_dir(app, thread_id)?
+        .join("blobs")
+        .join(format!("{}.pdf", doc.doc_id));
+
+    let pdf_bytes = fs::read(&blob_path).await.map_err(|_| {
+        format!(
+            "Original PDF bytes for '{}' are unavailable for visual rendering.",
+            doc.file_name
+        )
+    })?;
+
+    let zero_idx = page_number_one_based.saturating_sub(1);
+    tokio::task::spawn_blocking(move || {
+        let jpeg = crate::ocr::render_pdf_page_jpeg(&pdf_bytes, zero_idx, 1280)?;
+        let ocr_md = crate::ocr::ocr_pdf_page_to_markdown(&pdf_bytes, zero_idx).unwrap_or_default();
+        Ok((ocr_md, jpeg))
+    })
+    .await
+    .map_err(|e| format!("Visual PDF renderer task failed: {e}"))?
 }
