@@ -1,22 +1,26 @@
+use base64::Engine as _;
 use chrono::{Local, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::fs;
+use tokio::sync::oneshot;
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WEBVIEW_ID: AtomicU64 = AtomicU64::new(1);
 
-const DEFAULT_SEARXNG_CANDIDATES: [&str; 2] = [
-    "http://127.0.0.1:8080",
-    "http://127.0.0.1:8888",
-];
+/// Optional developer-hosted remote SearXNG URL (e.g. Some("https://search.yourdomain.com")).
+/// When None (default), `web_search` uses Tauri's built-in invisible OS WebView with no Docker or keys.
+const DEFAULT_REMOTE_SEARXNG_URL: Option<&str> = None;
+
 const MAX_WEBPAGE_BYTES: usize = 1_500_000;
 const DEFAULT_PAGE_CHUNK_CHARS: usize = 4_000;
-const MAX_PAGE_CHUNK_CHARS: usize = 8_000;
 const MAX_TIMER_SECONDS: u64 = 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -43,6 +47,13 @@ pub struct TimerUpdatePayload {
     pub label: String,
     pub remaining_secs: u64,
     pub done: bool,
+}
+
+struct HiddenWindowGuard(WebviewWindow);
+impl Drop for HiddenWindowGuard {
+    fn drop(&mut self) {
+        let _ = self.0.destroy();
+    }
 }
 
 // ---------------- 1. SYSTEM PROMPT ----------------
@@ -79,8 +90,8 @@ pub fn build_system_prompt(
 
     let online_guidance = if allow_online {
         "- Online tools (`web_search`, `read_webpage`, `get_weather`, `convert_currency`) are enabled.\n\
-- Your pretraining weights are static and can be outdated or incomplete. Whenever a request depends on external real-world facts, current events, release dates, product/nutrition/technical specifications, prices, forecasts, exchange rates, or specific URLs, invoke the appropriate tool(s) before answering rather than guessing.\n\
-- When `web_search` snippets lack full details (such as a deep table or full specification sheet), call `read_webpage` on the most relevant result URL.\n\
+- Your pretraining weights are static and may be incomplete or outdated. Whenever a request depends on external real-world facts, current events, release dates, product/nutrition/technical specifications, prices, forecasts, exchange rates, or specific URLs, call the appropriate tool(s) before answering rather than guessing.\n\
+- When `web_search` snippets do not contain the full table or specification details, call `read_webpage` on the most relevant result URL.\n\
 - Do not send private user message drafts or personal local attachments to `web_search`."
     } else {
         "- Online tools are currently disabled by the user. Rely on conversation context and local tools, and note briefly if answering requires enabling Web Search."
@@ -204,7 +215,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the live web via SearXNG for facts, current events, release dates, specifications, nutrition data, documentation, prices, or definitions. Pass a self-contained search query with full entity names rather than pronouns.",
+                "description": "Search the live web for facts, current events, release dates, specifications, nutrition data, documentation, prices, or definitions. Pass a self-contained search query with full entity names rather than pronouns.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -212,19 +223,10 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                             "type": "string",
                             "description": "Self-contained search query."
                         },
-                        "category": {
-                            "type": "string",
-                            "enum": ["general", "news", "it", "science"],
-                            "description": "Optional search vertical (defaults to 'general')."
-                        },
                         "time_range": {
                             "type": "string",
-                            "enum": ["day", "month", "year"],
+                            "enum": ["day", "week", "month", "year"],
                             "description": "Optional recency filter for time-sensitive topics."
-                        },
-                        "language": {
-                            "type": "string",
-                            "description": "Optional ISO 639-1 language code such as 'en', 'hi', 'es', 'fr', 'de'."
                         }
                     },
                     "required": ["query"]
@@ -236,7 +238,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_webpage",
-                "description": "Fetch and extract readable text and ASCII tables from a specific http:// or https:// URL. Use this for user-shared links or to inspect full details from a `web_search` result URL.",
+                "description": "Open and extract rendered text and Markdown tables from a specific http:// or https:// URL (including JavaScript-rendered product, spec, or documentation pages).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -308,9 +310,9 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
         "web_search" => {
             let q = args["query"].as_str().unwrap_or("web").trim();
             if done {
-                format!("Searched SearXNG for \"{q}\"")
+                format!("Searched live web for \"{q}\"")
             } else {
-                format!("Searching SearXNG for \"{q}\"...")
+                format!("Searching live web for \"{q}\"...")
             }
         }
         "read_webpage" => {
@@ -395,15 +397,15 @@ pub async fn execute_tool(
         "evaluate_math" => run_math(args["expression"].as_str().unwrap_or("")),
         "manage_records" => run_manage_records(app, args).await,
         "set_timer" => run_set_timer(app, args),
-        "web_search" => run_searxng_search(app, http, args).await,
-        "read_webpage" => run_read_webpage(http, args).await,
+        "web_search" => run_web_search(app, http, args).await,
+        "read_webpage" => run_read_webpage(app, http, args).await,
         "get_weather" => run_weather(http, args).await,
         "convert_currency" => run_currency(http, args).await,
         other => json!({ "error": format!("Unrecognized tool '{other}'") }).to_string(),
     }
 }
 
-// ---------------- 3. SEARXNG CONFIGURATION & JSON SEARCH ----------------
+// ---------------- 3. ZERO-DOCKER NATIVE WEBVIEW SEARCH (+ OPTIONAL REMOTE SEARXNG) ----------------
 
 fn config_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
@@ -439,180 +441,280 @@ pub async fn save_searxng_url(app: &AppHandle, url: Option<String>) -> Result<St
     };
     let serialized = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(&path, serialized).await.map_err(|e| e.to_string())?;
-
-    Ok(resolve_searxng_candidates(&cfg).into_iter().next().unwrap_or_default())
+    Ok(cleaned.unwrap_or_else(|| "built-in-webview".into()))
 }
 
-fn resolve_searxng_candidates(cfg: &AssistantConfig) -> Vec<String> {
-    if let Some(ref custom) = cfg.searxng_url {
-        let trimmed = custom.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return vec![trimmed.to_string()];
-        }
-    }
-    if let Ok(env_url) = std::env::var("SEARXNG_URL") {
-        let trimmed = env_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return vec![trimmed.to_string()];
-        }
-    }
-    DEFAULT_SEARXNG_CANDIDATES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
+fn configured_remote_searxng(cfg: &AssistantConfig) -> Option<String> {
+    cfg.searxng_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("SEARXNG_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| DEFAULT_REMOTE_SEARXNG_URL.map(String::from))
 }
 
-async fn run_searxng_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -> String {
+async fn run_web_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -> String {
     let query = args["query"].as_str().unwrap_or("").trim();
     if query.is_empty() {
         return json!({ "error": "Parameter 'query' cannot be empty." }).to_string();
     }
+    let time_range = args["time_range"].as_str().map(str::trim).filter(|s| !s.is_empty());
 
+    // 1. If a remote cloud SearXNG endpoint is configured, query its JSON API first
     let cfg = load_assistant_config(app).await;
-    let candidates = resolve_searxng_candidates(&cfg);
-
-    let mut params: Vec<(&str, String)> = vec![
-        ("q", query.to_string()),
-        ("format", "json".to_string()),
-    ];
-    if let Some(cat) = args["category"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("categories", cat.to_string()));
-    }
-    if let Some(tr) = args["time_range"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("time_range", tr.to_string()));
-    }
-    if let Some(lang) = args["language"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("language", lang.to_string()));
+    if let Some(remote_base) = configured_remote_searxng(&cfg) {
+        if let Ok(searx_json) = query_remote_searxng(http, &remote_base, query, time_range).await {
+            return searx_json;
+        }
     }
 
-    let mut last_err = String::new();
-    for base in &candidates {
-        let endpoint = format!("{}/search", base.trim_end_matches('/'));
-        let Ok(url) = reqwest::Url::parse_with_params(&endpoint, &params) else {
-            last_err = format!("Invalid SearXNG endpoint URL: {endpoint}");
-            continue;
-        };
+    // 2. Built-in Zero-Docker Native OS WebView search (DuckDuckGo primary -> Brave fallback)
+    let ddg_df = match time_range {
+        Some("day") => Some("d"),
+        Some("week") => Some("w"),
+        Some("month") => Some("m"),
+        Some("year") => Some("y"),
+        _ => None,
+    };
 
-        match http
-            .get(url)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
+    let mut ddg_params = vec![("q", query), ("ia", "web")];
+    if let Some(df) = ddg_df {
+        ddg_params.push(("df", df));
+    }
+
+    if let Ok(ddg_url) = reqwest::Url::parse_with_params("https://duckduckgo.com/", &ddg_params) {
+        if let Ok(raw_json) = run_hidden_webview_script(
+            app,
+            ddg_url.as_str(),
+            SERP_EXTRACTOR_JS,
+            Duration::from_secs(9),
+        )
+        .await
         {
-            Ok(resp) => {
-                let status = resp.status();
-                if status == reqwest::StatusCode::FORBIDDEN {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) {
+                if parsed["results"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
                     return json!({
-                        "error": format!(
-                            "SearXNG at {base} returned HTTP 403 Forbidden. Enable `json` under `search.formats` in SearXNG's settings.yml and restart the container."
-                        )
+                        "query": query,
+                        "results": parsed["results"]
                     })
                     .to_string();
                 }
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return json!({
-                        "error": format!(
-                            "SearXNG at {base} returned HTTP 429 Too Many Requests. Set `server.limiter: false` (or whitelist 127.0.0.1) in your local SearXNG configuration."
-                        )
-                    })
-                    .to_string();
-                }
-                if !status.is_success() {
-                    last_err = format!("SearXNG at {base} returned HTTP {status}");
-                    continue;
-                }
-
-                let body_text = match resp.text().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        last_err = format!("Failed reading SearXNG response from {base}: {e}");
-                        continue;
-                    }
-                };
-
-                let data: Value = match serde_json::from_str(&body_text) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return json!({
-                            "error": format!(
-                                "SearXNG at {base} returned HTML instead of JSON. Add `json` under `search.formats` in SearXNG's settings.yml."
-                            )
-                        })
-                        .to_string();
-                    }
-                };
-
-                return format_searxng_payload(query, &data);
             }
-            Err(e) => {
-                last_err = format!("Could not connect to SearXNG at {base} ({e})");
+        }
+    }
+
+    let mut brave_params = vec![("q", query), ("source", "web")];
+    if let Some(tf) = match time_range {
+        Some("day") => Some("pd"),
+        Some("week") => Some("pw"),
+        Some("month") => Some("pm"),
+        Some("year") => Some("py"),
+        _ => None,
+    } {
+        brave_params.push(("tf", tf));
+    }
+
+    if let Ok(brave_url) =
+        reqwest::Url::parse_with_params("https://search.brave.com/search", &brave_params)
+    {
+        if let Ok(raw_json) = run_hidden_webview_script(
+            app,
+            brave_url.as_str(),
+            SERP_EXTRACTOR_JS,
+            Duration::from_secs(9),
+        )
+        .await
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) {
+                if parsed["results"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    return json!({
+                        "query": query,
+                        "results": parsed["results"]
+                    })
+                    .to_string();
+                }
             }
         }
     }
 
     json!({
-        "error": format!(
-            "{last_err}. Ensure your local SearXNG instance is running (e.g. Docker on port 8080) or set SEARXNG_URL."
-        )
+        "query": query,
+        "error": "No live search results could be retrieved (check your internet connection)."
     })
     .to_string()
 }
 
-fn format_searxng_payload(query: &str, data: &Value) -> String {
-    let answers: Vec<Value> = data["answers"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    if let Some(s) = item.as_str() {
-                        Some(json!(s))
-                    } else {
-                        item["answer"].as_str().map(|ans| {
-                            json!({
-                                "answer": ans,
-                                "url": item["url"].as_str().unwrap_or("")
-                            })
-                        })
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+/// Spawns an invisible, unfocused, incognito OS WebView (`WKWebView` / `WebView2` / `WebKitGTK`),
+/// runs `js_script` once the page loads, captures the Base64-encoded JSON result via `on_navigation`
+/// without exposing Tauri IPC to external sites, and immediately destroys the WebView on exit.
+async fn run_hidden_webview_script(
+    app: &AppHandle,
+    url_str: &str,
+    js_script: &str,
+    timeout_dur: Duration,
+) -> Result<String, String> {
+    let target_url: tauri::Url = url_str
+        .parse()
+        .map_err(|e| format!("Invalid target URL: {e}"))?;
 
-    let infoboxes: Vec<Value> = data["infoboxes"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .take(2)
-                .map(|ib| {
-                    let attrs: Vec<Value> = ib["attributes"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .take(15)
-                                .filter_map(|attr| {
-                                    let label = attr["label"].as_str()?.trim();
-                                    let value = attr["value"].as_str()?.trim();
-                                    if label.is_empty() || value.is_empty() {
-                                        None
-                                    } else {
-                                        Some(json!({ "label": label, "value": value }))
+    let label = format!("bg_web_{}", NEXT_WEBVIEW_ID.fetch_add(1, Ordering::SeqCst));
+    let (tx, rx) = oneshot::channel::<String>();
+    let tx_slot: Arc<StdMutex<Option<oneshot::Sender<String>>>> = Arc::new(StdMutex::new(Some(tx)));
+    let tx_for_nav = tx_slot.clone();
+    let script_owned = js_script.to_string();
+
+    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target_url))
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .incognito(true)
+        .inner_size(1280.0, 900.0)
+        .on_navigation(move |nav_url| {
+            if nav_url.host_str() == Some("craftgpt.local") {
+                if let Some(query) = nav_url.query() {
+                    for pair in query.split('&') {
+                        if let Some(b64) = pair.strip_prefix("d=") {
+                            if let Ok(bytes) =
+                                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64)
+                            {
+                                if let Ok(decoded) = String::from_utf8(bytes) {
+                                    if let Ok(mut slot) = tx_for_nav.lock() {
+                                        if let Some(sender) = slot.take() {
+                                            let _ = sender.send(decoded);
+                                        }
                                     }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    json!({
-                        "title": ib["infobox"].as_str().unwrap_or(""),
-                        "summary": ib["content"].as_str().unwrap_or(""),
-                        "attributes": attrs
-                    })
-                })
-                .collect()
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            true
         })
-        .unwrap_or_default();
+        .on_page_load(move |webview, payload| {
+            if matches!(payload.event(), PageLoadEvent::Finished) {
+                let loaded = payload.url().as_str();
+                if loaded != "about:blank" && !loaded.contains("craftgpt.local") {
+                    let _ = webview.eval(&script_owned);
+                }
+            }
+        })
+        .build()
+        .map_err(|e| format!("Failed creating hidden browser view: {e}"))?;
+
+    let _cleanup_guard = HiddenWindowGuard(window);
+
+    tokio::time::timeout(timeout_dur, rx)
+        .await
+        .map_err(|_| "Timed out waiting for page to render.".to_string())?
+        .map_err(|_| "Background browser channel closed early.".to_string())
+}
+
+const SERP_EXTRACTOR_JS: &str = r#"
+(function() {
+  if (window.__cgpt_serp_running) return;
+  window.__cgpt_serp_running = true;
+
+  function sendPayload(obj) {
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(obj));
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      window.location.replace("http://craftgpt.local/capture?d=" + b64);
+    } catch (_) {}
+  }
+
+  function isSearchInternalHost(href) {
+    try {
+      const h = new URL(href).hostname.toLowerCase();
+      return h.includes("duckduckgo.com") || h.includes("brave.com");
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function harvestResults() {
+    const seen = new Set();
+    const results = [];
+    const cards = document.querySelectorAll(
+      'article[data-testid="result"], div[data-type="web"], .result, .snippet'
+    );
+
+    for (const card of cards) {
+      if (results.length >= 8) break;
+      const anchors = card.querySelectorAll('a[href^="http"]');
+      let targetUrl = "";
+      let title = "";
+      for (const a of anchors) {
+        if (!isSearchInternalHost(a.href)) {
+          targetUrl = a.href;
+          const t = (a.innerText || "").trim();
+          if (t.length > title.length) title = t;
+          if (title.length >= 12) break;
+        }
+      }
+      if (!targetUrl || seen.has(targetUrl)) continue;
+      if (!title) {
+        const h = card.querySelector("h2, h3");
+        if (h) title = (h.innerText || "").trim();
+      }
+      const fullText = (card.innerText || "").replace(/\s+/g, " ").trim();
+      let snippet = fullText.replace(title, "").trim();
+      if (snippet.length > 420) snippet = snippet.slice(0, 420);
+      if (title && snippet.length >= 20) {
+        seen.add(targetUrl);
+        results.push({ title, url: targetUrl, snippet });
+      }
+    }
+    return results;
+  }
+
+  let attempts = 0;
+  function poll() {
+    attempts++;
+    const items = harvestResults();
+    if (items.length >= 3 || attempts >= 18) {
+      sendPayload({ results: items });
+    } else {
+      setTimeout(poll, 180);
+    }
+  }
+  setTimeout(poll, 250);
+})();
+"#;
+
+async fn query_remote_searxng(
+    http: &reqwest::Client,
+    base: &str,
+    query: &str,
+    time_range: Option<&str>,
+) -> Result<String, String> {
+    let endpoint = format!("{}/search", base.trim_end_matches('/'));
+    let mut params = vec![("q", query), ("format", "json")];
+    if let Some(tr) = time_range {
+        params.push(("time_range", tr));
+    }
+    let url = reqwest::Url::parse_with_params(&endpoint, &params).map_err(|e| e.to_string())?;
+    let resp = http
+        .get(url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
 
     let results: Vec<Value> = data["results"]
         .as_array()
@@ -620,45 +722,32 @@ fn format_searxng_payload(query: &str, data: &Value) -> String {
             arr.iter()
                 .take(8)
                 .map(|r| {
-                    let mut entry = json!({
+                    json!({
                         "title": r["title"].as_str().unwrap_or(""),
                         "url": r["url"].as_str().unwrap_or(""),
                         "snippet": truncate_chars(r["content"].as_str().unwrap_or(""), 420),
-                    });
-                    if let Some(date) = r["publishedDate"]
-                        .as_str()
-                        .or_else(|| r["pubdate"].as_str())
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        entry["published_date"] = json!(date);
-                    }
-                    if let Some(eng) = r["engine"].as_str().filter(|s| !s.is_empty()) {
-                        entry["engine"] = json!(eng);
-                    }
-                    entry
+                        "published_date": r["publishedDate"].as_str().unwrap_or("")
+                    })
                 })
                 .collect()
         })
         .unwrap_or_default();
 
-    let suggestions: Vec<&str> = data["suggestions"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|s| s.as_str()).take(5).collect())
-        .unwrap_or_default();
-
-    json!({
+    if results.is_empty() {
+        return Err("Empty SearXNG results".into());
+    }
+    Ok(json!({
         "query": query,
-        "direct_answers": answers,
-        "infoboxes": infoboxes,
-        "results": results,
-        "suggestions": suggestions
+        "direct_answers": data["answers"],
+        "infoboxes": data["infoboxes"],
+        "results": results
     })
-    .to_string()
+    .to_string())
 }
 
-// ---------------- 4. WEBPAGE READER (`html2text`) ----------------
+// ---------------- 4. WEBPAGE READER (JS-RENDERED WEBVIEW + `html2text` FALLBACK) ----------------
 
-async fn run_read_webpage(http: &reqwest::Client, args: &Value) -> String {
+async fn run_read_webpage(app: &AppHandle, http: &reqwest::Client, args: &Value) -> String {
     let url_str = args["url"].as_str().unwrap_or("").trim();
     let Ok(parsed_url) = reqwest::Url::parse(url_str) else {
         return json!({ "error": "Provide a valid http:// or https:// URL." }).to_string();
@@ -668,14 +757,112 @@ async fn run_read_webpage(http: &reqwest::Client, args: &Value) -> String {
     }
 
     let start_char = args["start_char"].as_u64().unwrap_or(0) as usize;
+    let chunk_len = DEFAULT_PAGE_CHUNK_CHARS;
 
+    // 1. Render in hidden native OS WebView first so JS SPAs and dynamic HTML tables populate
+    let page_js = build_page_extractor_js(start_char, chunk_len);
+    if let Ok(raw_json) =
+        run_hidden_webview_script(app, url_str, &page_js, Duration::from_secs(10)).await
+    {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+            if val["content"]
+                .as_str()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return val.to_string();
+            }
+        }
+    }
+
+    // 2. Fallback to direct HTTP + `html2text` (handles raw JSON, plain text, Markdown, or non-HTML endpoints)
+    run_http_fallback_reader(http, parsed_url, url_str, start_char, chunk_len).await
+}
+
+fn build_page_extractor_js(start_char: usize, chunk_len: usize) -> String {
+    format!(
+        r#"
+(function() {{
+  if (window.__cgpt_page_running) return;
+  window.__cgpt_page_running = true;
+
+  function sendPayload(obj) {{
+    try {{
+      const bytes = new TextEncoder().encode(JSON.stringify(obj));
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      window.location.replace("http://craftgpt.local/capture?d=" + b64);
+    }} catch (_) {{}}
+  }}
+
+  function extractStructuredText() {{
+    const clone = document.body ? document.body.cloneNode(true) : null;
+    if (!clone) return "";
+    clone.querySelectorAll("script, style, noscript, svg, nav, footer").forEach(el => el.remove());
+
+    clone.querySelectorAll("table").forEach(tbl => {{
+      const rows = [];
+      tbl.querySelectorAll("tr").forEach(tr => {{
+        const cells = Array.from(tr.querySelectorAll("th, td"))
+          .map(c => (c.innerText || c.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        if (cells.length) rows.push("| " + cells.join(" | ") + " |");
+      }});
+      if (rows.length) {{
+        const pre = document.createElement("pre");
+        pre.textContent = "\n" + rows.join("\n") + "\n";
+        tbl.replaceWith(pre);
+      }}
+    }});
+
+    return (clone.innerText || clone.textContent || "")
+      .split("\n")
+      .map(l => l.trimEnd())
+      .filter((l, i, arr) => !(l === "" && arr[i - 1] === ""))
+      .join("\n")
+      .trim();
+  }}
+
+  let tries = 0;
+  function poll() {{
+    tries++;
+    const text = extractStructuredText();
+    if (text.length >= 300 || tries >= 10) {{
+      const start = {start_char};
+      const maxLen = {chunk_len};
+      const slice = text.slice(start, start + maxLen);
+      const end = start + slice.length;
+      sendPayload({{
+        url: window.location.href,
+        title: document.title || "",
+        total_chars: text.length,
+        start_char: start,
+        end_char: end,
+        has_more: end < text.length,
+        next_start_char: end < text.length ? end : null,
+        content: slice
+      }});
+    }} else {{
+      setTimeout(poll, 200);
+    }}
+  }}
+  setTimeout(poll, 350);
+}})();
+"#
+    )
+}
+
+async fn run_http_fallback_reader(
+    http: &reqwest::Client,
+    parsed_url: reqwest::Url,
+    url_str: &str,
+    start_char: usize,
+    chunk_len: usize,
+) -> String {
     let resp = match http
         .get(parsed_url)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,text/plain,text/markdown,application/json;q=0.9",
-        )
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(10))
         .send()
         .await
     {
@@ -698,35 +885,21 @@ async fn run_read_webpage(http: &reqwest::Client, args: &Value) -> String {
         || content_type.starts_with("video/")
         || content_type.starts_with("audio/")
         || content_type.contains("application/octet-stream")
-        || content_type.contains("application/zip")
         || content_type.contains("application/pdf")
     {
-        return json!({
-            "error": format!("Unsupported binary content-type '{content_type}'.")
-        })
-        .to_string();
+        return json!({ "error": format!("Unsupported binary content-type '{content_type}'.") })
+            .to_string();
     }
 
     let mut raw_bytes = Vec::with_capacity(64 * 1024);
     let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        match chunk_res {
-            Ok(chunk) => {
-                let remaining = MAX_WEBPAGE_BYTES.saturating_sub(raw_bytes.len());
-                if chunk.len() >= remaining {
-                    raw_bytes.extend_from_slice(&chunk[..remaining]);
-                    break;
-                }
-                raw_bytes.extend_from_slice(&chunk);
-            }
-            Err(e) => {
-                if raw_bytes.is_empty() {
-                    return json!({ "error": format!("Failed reading response body: {e}") })
-                        .to_string();
-                }
-                break;
-            }
+    while let Some(Ok(chunk)) = stream.next().await {
+        let rem = MAX_WEBPAGE_BYTES.saturating_sub(raw_bytes.len());
+        if chunk.len() >= rem {
+            raw_bytes.extend_from_slice(&chunk[..rem]);
+            break;
         }
+        raw_bytes.extend_from_slice(&chunk);
     }
 
     let rendered = if content_type.contains("html") {
@@ -736,27 +909,8 @@ async fn run_read_webpage(http: &reqwest::Client, args: &Value) -> String {
         String::from_utf8_lossy(&raw_bytes).into_owned()
     };
 
-    let compact: String = rendered
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let total_chars = compact.chars().count();
-    if start_char >= total_chars {
-        return json!({
-            "url": url_str,
-            "total_chars": total_chars,
-            "start_char": start_char,
-            "end_char": total_chars,
-            "has_more": false,
-            "content": ""
-        })
-        .to_string();
-    }
-
-    let chunk_len = DEFAULT_PAGE_CHUNK_CHARS.min(MAX_PAGE_CHUNK_CHARS);
-    let slice: String = compact.chars().skip(start_char).take(chunk_len).collect();
+    let total_chars = rendered.chars().count();
+    let slice: String = rendered.chars().skip(start_char).take(chunk_len).collect();
     let end_char = start_char + slice.chars().count();
 
     json!({
@@ -792,7 +946,7 @@ fn run_math(expression: &str) -> String {
         .to_string(),
         Err(err) => json!({
             "expression": trimmed,
-            "error": format!("Invalid math expression ({err}). Pass pure numeric syntax such as '(150 * 0.18) + 42' or 'sqrt(144)'.")
+            "error": format!("Invalid math expression ({err}). Pass numeric syntax such as '(150 * 0.18) + 42' or 'sqrt(144)'.")
         })
         .to_string(),
     }
@@ -1139,7 +1293,6 @@ async fn run_weather(http: &reqwest::Client, args: &Value) -> String {
     .to_string()
 }
 
-/// Standard WMO 4677 numeric weather code table returned by Open-Meteo.
 fn wmo_weather_description(code: i64) -> &'static str {
     match code {
         0 => "Clear sky",
