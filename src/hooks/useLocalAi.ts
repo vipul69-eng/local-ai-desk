@@ -260,7 +260,34 @@ export function useLocalAi() {
         return;
       }
       unlisteners.push(unTimer);
-
+      // Add here (after unlisteners.push(unTimer), before try {)
+      const unOpenThread = await listen<string>("open-thread-in-main", async (e) => {
+        if (disposed) return;
+        const threadId = e.payload;
+        try {
+          const [loaded, refreshedThreads] = await Promise.all([
+            invoke<StoredChatThread>("load_chat_thread", { threadId }),
+            invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
+          ]);
+          if (disposed) return;
+          setThreads(refreshedThreads);
+          activeThreadMetaRef.current = {
+            id: loaded.id,
+            title: loaded.title,
+            createdAt: loaded.createdAt,
+          };
+          setActiveThreadId(loaded.id);
+          updateMessages(() => loaded.messages);
+        } catch {
+          // Ignore if thread was empty
+        }
+      });
+      if (disposed) {
+        unOpenThread();
+        return;
+      }
+      unlisteners.push(unOpenThread);
+      
       try {
         const [boot, savedThreads] = await Promise.all([
           invoke<AppBootstrap>("get_initial_state"),
