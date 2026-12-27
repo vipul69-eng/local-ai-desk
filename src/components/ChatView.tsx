@@ -182,6 +182,10 @@ export function ChatView({
   const [showTechDetail, setShowTechDetail] = useState(false);
   const [indexedDocs, setIndexedDocs] = useState<IndexedDocument[]>([]);
   const [indexingStatus, setIndexingStatus] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+const activeThreadIdRef = useRef(activeThreadId);
+const isIngestingRef = useRef(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -191,50 +195,6 @@ export function ChatView({
   const activeModeObj =
     ASSISTANT_MODES.find((m) => m.id === assistantMode) ?? ASSISTANT_MODES[0];
   
-
-  useEffect(() => {
-  invoke<IndexedDocument[]>("list_thread_documents", { threadId: activeThreadId })
-    .then(setIndexedDocs)
-    .catch(() => setIndexedDocs([]));
-}, [activeThreadId]);
-
-  useEffect(() => {
-  const unlistenProgress = listen<RagProgressPayload>("rag-index-progress", (e) => {
-    const p = e.payload;
-    if (p.threadId !== activeThreadId) return;
-    if (p.stage === "parsing") {
-      setIndexingStatus(`Parsing ${p.fileName}...`);
-    } else if (p.stage === "embedding") {
-      setIndexingStatus(`Embedding ${p.fileName} (${p.completedChunks}/${p.totalChunks} chunks)...`);
-    } else if (p.stage === "ready") {
-      setIndexingStatus(null);
-    } else if (p.stage === "error") {
-      setIndexingStatus(p.message ?? `Failed indexing ${p.fileName}`);
-    }
-  });
-
-  const unlistenDrop = getCurrentWebview().onDragDropEvent(async (event) => {
-    if (event.payload.type === "drop" && event.payload.paths.length > 0) {
-      try {
-        await invoke<IndexedDocument[]>("ingest_document_paths", {
-          threadId: activeThreadId,
-          paths: event.payload.paths,
-        });
-        const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-          threadId: activeThreadId,
-        });
-        setIndexedDocs(refreshed);
-      } catch (err) {
-        setIndexingStatus(String(err));
-      }
-    }
-  });
-
-  return () => {
-    unlistenProgress.then((fn) => fn());
-    unlistenDrop.then((fn) => fn());
-  };
-}, [activeThreadId]);
 
   function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -246,29 +206,140 @@ export function ChatView({
   return btoa(binary);
 }
 
+useEffect(() => {
+  activeThreadIdRef.current = activeThreadId;
+  invoke<IndexedDocument[]>("list_thread_documents", { threadId: activeThreadId })
+    .then(setIndexedDocs)
+    .catch(() => setIndexedDocs([]));
+}, [activeThreadId]);
+
+useEffect(() => {
+  let disposed = false;
+  let unlistenProgressFn: (() => void) | null = null;
+  let unlistenDropFn: (() => void) | null = null;
+
+  // Prevent OS WebView from navigating directly to dropped PDF files
+  const preventBrowserFileNav = (ev: DragEvent) => {
+    ev.preventDefault();
+  };
+  window.addEventListener("dragover", preventBrowserFileNav);
+  window.addEventListener("drop", preventBrowserFileNav);
+
+  listen<RagProgressPayload>("rag-index-progress", (e) => {
+    if (disposed) return;
+    const p = e.payload;
+    if (p.threadId !== activeThreadIdRef.current) return;
+
+    if (p.stage === "parsing") {
+      setIndexingStatus(`Extracting pages from ${p.fileName}...`);
+    } else if (p.stage === "embedding") {
+      const pct = p.totalChunks > 0 ? Math.round((p.completedChunks / p.totalChunks) * 100) : 0;
+      setIndexingStatus(
+        `Indexing ${p.fileName}: ${p.completedChunks}/${p.totalChunks} chunks (${pct}%)...`
+      );
+    } else if (p.stage === "ready") {
+      setIndexingStatus(null);
+    } else if (p.stage === "error") {
+      setIndexingStatus(p.message ?? `Failed indexing ${p.fileName}`);
+    }
+  }).then((fn) => {
+    if (disposed) fn();
+    else unlistenProgressFn = fn;
+  });
+
+  getCurrentWebview()
+    .onDragDropEvent(async (event) => {
+      if (disposed) return;
+      const kind = event.payload.type;
+
+      if (kind === "enter" || kind === "over") {
+        setIsDraggingFile(true);
+        return;
+      }
+      if (kind === "leave") {
+        setIsDraggingFile(false);
+        return;
+      }
+      if (kind === "drop") {
+        setIsDraggingFile(false);
+        const paths = event.payload.paths ?? [];
+        if (paths.length === 0 || isIngestingRef.current) return;
+
+        isIngestingRef.current = true;
+        const targetThread = activeThreadIdRef.current;
+        try {
+          await invoke<IndexedDocument[]>("ingest_document_paths", {
+            threadId: targetThread,
+            paths,
+          });
+          const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+            threadId: targetThread,
+          });
+          if (activeThreadIdRef.current === targetThread) {
+            setIndexedDocs(refreshed);
+          }
+        } catch (err) {
+          setIndexingStatus(String(err));
+        } finally {
+          isIngestingRef.current = false;
+        }
+      }
+    })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlistenDropFn = fn;
+    });
+
+  return () => {
+    disposed = true;
+    window.removeEventListener("dragover", preventBrowserFileNav);
+    window.removeEventListener("drop", preventBrowserFileNav);
+    if (unlistenProgressFn) unlistenProgressFn();
+    if (unlistenDropFn) unlistenDropFn();
+  };
+}, []);
+
+function fileToBase64Native(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? "");
+      const commaIdx = dataUrl.indexOf(",");
+      resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed reading file"));
+    reader.readAsDataURL(file);
+  });
+}
+
 async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
   const files = Array.from(e.target.files ?? []);
   e.target.value = "";
-  if (files.length === 0) return;
+  if (files.length === 0 || isIngestingRef.current) return;
 
-  for (const file of files) {
-    try {
-      const buf = await file.arrayBuffer();
-      const bytesBase64 = arrayBufferToBase64(buf);
+  isIngestingRef.current = true;
+  const targetThread = activeThreadIdRef.current;
+  try {
+    for (const file of files) {
+      setIndexingStatus(`Reading ${file.name}...`);
+      const bytesBase64 = await fileToBase64Native(file);
       await invoke<IndexedDocument>("ingest_document_bytes", {
-        threadId: activeThreadId,
+        threadId: targetThread,
         fileName: file.name,
         bytesBase64,
       });
-    } catch (err) {
-      setIndexingStatus(String(err));
     }
+    const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+      threadId: targetThread,
+    });
+    if (activeThreadIdRef.current === targetThread) {
+      setIndexedDocs(refreshed);
+    }
+  } catch (err) {
+    setIndexingStatus(String(err));
+  } finally {
+    isIngestingRef.current = false;
   }
-
-  const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-    threadId: activeThreadId,
-  });
-  setIndexedDocs(refreshed);
 }
 
 async function handleRemoveDoc(docId: string) {
