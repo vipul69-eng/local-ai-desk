@@ -60,6 +60,8 @@ impl Drop for HiddenWindowGuard {
 
 pub fn build_system_prompt(
     allow_online: bool,
+    attached_docs: &[crate::rag::IndexedDocument],
+    rag_passages: &[crate::rag::RetrievedPassage],
     response_style: Option<&str>,
     language: Option<&str>,
     user_name: Option<&str>,
@@ -89,15 +91,12 @@ pub fn build_system_prompt(
     };
 
     let online_guidance = if allow_online {
-        "- Online tools (`web_search`, `read_webpage`, `get_weather`, `convert_currency`) are enabled.\n\
-- Your pretraining weights are static and may be incomplete or outdated. Whenever a request depends on external real-world facts, current events, release dates, product/nutrition/technical specifications, prices, forecasts, exchange rates, or specific URLs, call the appropriate tool(s) before answering rather than guessing.\n\
-- When `web_search` snippets do not contain the full table or specification details, call `read_webpage` on the most relevant result URL.\n\
-- Do not send private user message drafts or personal local attachments to `web_search`."
+        "- Online tools (`web_search`, `read_webpage`, `get_weather`, `convert_currency`) are enabled for external public facts. Never send private local document excerpts to `web_search`."
     } else {
-        "- Online tools are currently disabled by the user. Rely on conversation context and local tools, and note briefly if answering requires enabling Web Search."
+        "- Online web tools are disabled, while all local tools (including local document RAG tools `index_local_document`, `search_documents`, and `read_document_chunks`) remain active offline."
     };
 
-    format!(
+    let mut prompt = format!(
         "You are an adaptive personal assistant running locally on the user's computer.\n\
 Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 {style_rule}\n\
@@ -106,15 +105,48 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 Operating principles:\n\
 - Maintain multi-turn continuity across the conversation.\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Decide autonomously when tools help: use `evaluate_math` for exact arithmetic, formulas, scaling, and unit conversions; `manage_records` to store or retrieve persistent user lists, tasks, shopping items, or notes; `set_timer` for countdowns; and `get_current_datetime` for exact clock queries.\n\
-- Present responses in clean Markdown without exposing raw JSON tool payloads or internal tool mechanics.\n\
+- Decide autonomously when tools help: use `index_local_document` if the user gives a file path on their computer/Desktop to read; use `search_documents` or `read_document_chunks` to explore indexed documents in depth; use `evaluate_math` for exact calculations; `manage_records` for persistent lists/notes; and `set_timer` for countdowns.\n\
+- When answering from attached local documents, cite the document name and page number (e.g., `[report.pdf, p. 4]`).\n\
+- Present responses in clean Markdown without exposing raw JSON tool payloads.\n\
 {online_guidance}"
-    )
+    );
+
+    if !attached_docs.is_empty() {
+        prompt.push_str("\n\n=== LOCAL DOCUMENTS INDEXED IN THIS CHAT ===\n");
+        for doc in attached_docs {
+            prompt.push_str(&format!(
+                "- {} (doc_id: {}, pages: {}, chunks: {})\n",
+                doc.file_name, doc.doc_id, doc.page_count, doc.chunk_count
+            ));
+        }
+    }
+
+    if !rag_passages.is_empty() {
+        prompt.push_str(
+            "\n=== TOP RETRIEVED PASSAGES FROM ATTACHED DOCUMENTS (LOCAL VECTOR RAG) ===\n\
+Use these retrieved passages directly when relevant, or call `search_documents` / `read_document_chunks` if you need different sections:\n",
+        );
+        for (i, p) in rag_passages.iter().enumerate() {
+            let loc = match p.page_number {
+                Some(pg) => format!("{}, Page {}, Chunk #{}", p.file_name, pg, p.chunk_index),
+                None => format!("{}, Chunk #{}", p.file_name, p.chunk_index),
+            };
+            prompt.push_str(&format!(
+                "\n--- Passage {} [{}] (score: {:.3}) ---\n{}\n",
+                i + 1,
+                loc,
+                p.score,
+                p.content
+            ));
+        }
+    }
+
+    prompt
 }
 
 // ---------------- 2. GENERIC TOOL DEFINITIONS ----------------
 
-pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
+pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "type": "function",
@@ -302,6 +334,79 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
         }));
     }
 
+    // Always available offline: lets the user point to any file on their Desktop/computer in chat
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "index_local_document",
+            "description": "Parse, chunk, and create local vector embeddings for a document file on the user's computer (supports PDF, DOCX, TXT, MD, CSV, JSON, HTML, and source code). Accepts paths like '~/Desktop/report.pdf'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "Local filesystem path to the document (supports '~/...')."
+                    }
+                },
+                "required": ["file_path"]
+            }
+        }
+    }));
+
+    if has_indexed_docs {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_documents",
+                "description": "Run local hybrid vector + keyword RAG search across documents indexed in this chat. Use this for targeted lookups, specific clauses/figures, or comparing multiple attached documents.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Semantic and keyword search query."
+                        },
+                        "file_name": {
+                            "type": "string",
+                            "description": "Optional filename filter when searching one specific document."
+                        },
+                        "top_k": {
+                            "type": "integer",
+                            "description": "Number of passages to retrieve (1 to 10, default 5)."
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_document_chunks",
+                "description": "Read sequential chunks from an indexed document (useful for reading executive summaries at start_chunk = 0 or reading adjacent chunks around a retrieved table).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_name": {
+                            "type": "string",
+                            "description": "Document file name (or doc_id)."
+                        },
+                        "start_chunk": {
+                            "type": "integer",
+                            "description": "0-based starting chunk index."
+                        },
+                        "count": {
+                            "type": "integer",
+                            "description": "Number of consecutive chunks to read (1 to 6, default 3)."
+                        }
+                    },
+                    "required": ["file_name", "start_chunk"]
+                }
+            }
+        }));
+    }
+
     tools
 }
 
@@ -376,6 +481,30 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
                 "Checking clock...".into()
             }
         }
+        "index_local_document" => {
+            let p = args["file_path"].as_str().unwrap_or("document").trim();
+            if done {
+                format!("Indexed local document \"{p}\"")
+            } else {
+                format!("Parsing & embedding \"{p}\" locally...")
+            }
+        }
+        "search_documents" => {
+            let q = args["query"].as_str().unwrap_or("documents").trim();
+            if done {
+                format!("Searched local documents for \"{q}\"")
+            } else {
+                format!("Searching attached documents for \"{q}\"...")
+            }
+        }
+        "read_document_chunks" => {
+            let f = args["file_name"].as_str().unwrap_or("document").trim();
+            if done {
+                format!("Read section from \"{f}\"")
+            } else {
+                format!("Reading section from \"{f}\"...")
+            }
+        }
         _ => {
             if done {
                 format!("Completed {name}")
@@ -388,15 +517,96 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
 
 pub async fn execute_tool(
     app: &AppHandle,
-    http: &reqwest::Client,
+    state: &crate::AppState,
+    thread_id: &str,
     name: &str,
     args: &Value,
 ) -> String {
+    let http = &state.http;
     match name {
         "get_current_datetime" => run_datetime(),
         "evaluate_math" => run_math(args["expression"].as_str().unwrap_or("")),
         "manage_records" => run_manage_records(app, args).await,
         "set_timer" => run_set_timer(app, args),
+        "index_local_document" => {
+            let path = args["file_path"].as_str().unwrap_or("").trim();
+            if path.is_empty() {
+                return json!({ "error": "Parameter 'file_path' is required." }).to_string();
+            }
+            let embed_port = match crate::ensure_embedding_sidecar(app, state).await {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": e }).to_string(),
+            };
+            match crate::rag::ingest_file_from_path(
+                app,
+                http,
+                &state.rag_cache,
+                embed_port,
+                thread_id,
+                path,
+            )
+            .await
+            {
+                Ok(doc) => json!({ "status": "indexed", "document": doc }).to_string(),
+                Err(e) => json!({ "error": e }).to_string(),
+            }
+        }
+        "search_documents" => {
+            let query = args["query"].as_str().unwrap_or("").trim();
+            let file_name = args["file_name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
+            let embed_port = match crate::ensure_embedding_sidecar(app, state).await {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": e }).to_string(),
+            };
+            match crate::rag::search_thread_documents(
+                app,
+                http,
+                &state.rag_cache,
+                embed_port,
+                thread_id,
+                query,
+                file_name,
+                top_k,
+            )
+            .await
+            {
+                Ok(hits) => {
+                    let formatted: Vec<Value> = hits
+                        .into_iter()
+                        .map(|h| {
+                            json!({
+                                "file_name": h.file_name,
+                                "page_number": h.page_number,
+                                "chunk_index": h.chunk_index,
+                                "score": (h.score * 1000.0).round() / 1000.0,
+                                "content": h.content
+                            })
+                        })
+                        .collect();
+                    json!({ "query": query, "passages": formatted }).to_string()
+                }
+                Err(e) => json!({ "error": e }).to_string(),
+            }
+        }
+        "read_document_chunks" => {
+            let file_name = args["file_name"].as_str().unwrap_or("");
+            let start_chunk = args["start_chunk"].as_u64().unwrap_or(0) as usize;
+            let count = args["count"].as_u64().unwrap_or(3) as usize;
+            match crate::rag::read_sequential_chunks(
+                app,
+                &state.rag_cache,
+                thread_id,
+                file_name,
+                start_chunk,
+                count,
+            )
+            .await
+            {
+                Ok(val) => val.to_string(),
+                Err(e) => json!({ "error": e }).to_string(),
+            }
+        }
         "web_search" => run_web_search(app, http, args).await,
         "read_webpage" => run_read_webpage(app, http, args).await,
         "get_weather" => run_weather(http, args).await,
