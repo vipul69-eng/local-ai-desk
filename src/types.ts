@@ -121,3 +121,18 @@ export interface IndexedDocument {
   addedAt: string;
   outline?: string[];
 }
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+  images?: string[];
+}
+
+export interface RagProgressPayload {
+  threadId: string;
+  fileName: string;
+  stage: "parsing" | "ocr" | "embedding" | "ready" | "error";
+  completedChunks: number;
+  totalChunks: number;
+  message?: string | null;
+}
