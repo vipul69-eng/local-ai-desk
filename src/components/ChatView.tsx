@@ -13,6 +13,10 @@ import type {
 } from "../types";
 import { ChatSidebar } from "./ChatSidebar";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import type { IndexedDocument, RagProgressPayload } from "../types";
 
 interface Props {
   serverStatus: ServerStatus;
@@ -176,6 +180,8 @@ export function ChatView({
   const [infoModal, setInfoModal] = useState<"privacy" | "terms" | "help" | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showTechDetail, setShowTechDetail] = useState(false);
+  const [indexedDocs, setIndexedDocs] = useState<IndexedDocument[]>([]);
+  const [indexingStatus, setIndexingStatus] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -184,6 +190,94 @@ export function ChatView({
   const isHome = messages.length === 0;
   const activeModeObj =
     ASSISTANT_MODES.find((m) => m.id === assistantMode) ?? ASSISTANT_MODES[0];
+  
+
+  useEffect(() => {
+  invoke<IndexedDocument[]>("list_thread_documents", { threadId: activeThreadId })
+    .then(setIndexedDocs)
+    .catch(() => setIndexedDocs([]));
+}, [activeThreadId]);
+
+  useEffect(() => {
+  const unlistenProgress = listen<RagProgressPayload>("rag-index-progress", (e) => {
+    const p = e.payload;
+    if (p.threadId !== activeThreadId) return;
+    if (p.stage === "parsing") {
+      setIndexingStatus(`Parsing ${p.fileName}...`);
+    } else if (p.stage === "embedding") {
+      setIndexingStatus(`Embedding ${p.fileName} (${p.completedChunks}/${p.totalChunks} chunks)...`);
+    } else if (p.stage === "ready") {
+      setIndexingStatus(null);
+    } else if (p.stage === "error") {
+      setIndexingStatus(p.message ?? `Failed indexing ${p.fileName}`);
+    }
+  });
+
+  const unlistenDrop = getCurrentWebview().onDragDropEvent(async (event) => {
+    if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+      try {
+        await invoke<IndexedDocument[]>("ingest_document_paths", {
+          threadId: activeThreadId,
+          paths: event.payload.paths,
+        });
+        const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+          threadId: activeThreadId,
+        });
+        setIndexedDocs(refreshed);
+      } catch (err) {
+        setIndexingStatus(String(err));
+      }
+    }
+  });
+
+  return () => {
+    unlistenProgress.then((fn) => fn());
+    unlistenDrop.then((fn) => fn());
+  };
+}, [activeThreadId]);
+
+  function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+  const files = Array.from(e.target.files ?? []);
+  e.target.value = "";
+  if (files.length === 0) return;
+
+  for (const file of files) {
+    try {
+      const buf = await file.arrayBuffer();
+      const bytesBase64 = arrayBufferToBase64(buf);
+      await invoke<IndexedDocument>("ingest_document_bytes", {
+        threadId: activeThreadId,
+        fileName: file.name,
+        bytesBase64,
+      });
+    } catch (err) {
+      setIndexingStatus(String(err));
+    }
+  }
+
+  const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+    threadId: activeThreadId,
+  });
+  setIndexedDocs(refreshed);
+}
+
+async function handleRemoveDoc(docId: string) {
+  const updated = await invoke<IndexedDocument[]>("remove_thread_document", {
+    threadId: activeThreadId,
+    docId,
+  });
+  setIndexedDocs(updated);
+}
 
   useEffect(() => {
     if (!isHome) {
@@ -401,14 +495,46 @@ export function ChatView({
         </div>
 
         <div className="composer-tools-right">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept={SUPPORTED_TEXT_EXTENSIONS.join(",")}
-            style={{ display: "none" }}
-            onChange={(e) => void handleFilesSelected(e.target.files)}
-          />
+<input
+  ref={fileInputRef}
+  type="file"
+  multiple
+  accept=".pdf,.docx,.txt,.md,.csv,.tsv,.json,.yaml,.yml,.toml,.html,.htm,.log,.rs,.py,.js,.ts,.tsx"
+  style={{ display: "none" }}
+  onChange={handleFileSelect}
+/>
+
+{(indexedDocs.length > 0 || indexingStatus) && (
+  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "6px 12px 0" }}>
+    {indexedDocs.map((doc) => (
+      <span
+        key={doc.docId}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 6,
+          fontSize: "0.76rem",
+          padding: "3px 9px",
+          borderRadius: 999,
+          background: "rgba(0,0,0,0.06)",
+        }}
+      >
+        <span>📄 {doc.fileName} ({doc.chunkCount} chunks)</span>
+        <button
+          type="button"
+          onClick={() => handleRemoveDoc(doc.docId)}
+          style={{ border: "none", background: "transparent", cursor: "pointer", padding: 0 }}
+          title="Remove document from this chat"
+        >
+          ×
+        </button>
+      </span>
+    ))}
+    {indexingStatus && (
+      <span style={{ fontSize: "0.76rem", opacity: 0.75 }}>{indexingStatus}</span>
+    )}
+  </div>
+)}
 
           {/* Paperclip File Attachment Button */}
           <button
