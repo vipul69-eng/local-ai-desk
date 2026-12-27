@@ -238,13 +238,42 @@ pub struct AppState {
     pub embed_process: Arc<StdMutex<ProcessSlot>>,
     pub start_lock: Arc<AsyncMutex<()>>,
     pub embed_start_lock: Arc<AsyncMutex<()>>,
+    pub embed_request_lock: Arc<AsyncMutex<()>>,
     pub rag_cache: Arc<rag::RagCache>,
     pub is_downloading: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
     pub chat_cancel: Arc<AtomicBool>,
     pub active_streams: Arc<AtomicUsize>,
+    pub active_embeddings: Arc<AtomicUsize>,
     pub shutting_down: Arc<AtomicBool>,
     pub http: reqwest::Client,
+}
+
+pub struct EmbedActivityGuard {
+    counter: Arc<AtomicUsize>,
+    process: Arc<StdMutex<ProcessSlot>>,
+}
+
+impl EmbedActivityGuard {
+    pub fn new(state: &AppState) -> Self {
+        state.active_embeddings.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = state.embed_process.lock() {
+            slot.last_active = Instant::now();
+        }
+        Self {
+            counter: state.active_embeddings.clone(),
+            process: state.embed_process.clone(),
+        }
+    }
+}
+
+impl Drop for EmbedActivityGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.process.lock() {
+            slot.last_active = Instant::now();
+        }
+    }
 }
 
 struct DownloadFlagGuard(Arc<AtomicBool>);
@@ -637,6 +666,16 @@ async fn start_sidecar_and_wait(
     Err(msg)
 }
 
+pub async fn restart_embedding_sidecar(app: &AppHandle, state: &AppState) -> Result<u16, String> {
+    if let Ok(mut slot) = state.embed_process.lock() {
+        slot.ready = false;
+        if let Some(child) = slot.child.take() {
+            let _ = child.kill();
+        }
+    }
+    ensure_embedding_sidecar(app, state).await
+}
+
 /// Starts the lightweight local embedding sidecar (`bge-small-en-v1.5-f16.gguf`) on demand
 /// and automatically unloads it after 90 seconds of inactivity to keep RAM usage minimal.
 pub async fn ensure_embedding_sidecar(app: &AppHandle, state: &AppState) -> Result<u16, String> {
@@ -691,14 +730,14 @@ pub async fn ensure_embedding_sidecar(app: &AppHandle, state: &AppState) -> Resu
             "--embeddings",
             "--pooling",
             "cls",
+            "-np",
+            "4",
             "-c",
             "2048",
             "-b",
             "2048",
             "-ub",
             "2048",
-            "-np",
-            "1",
             "-ngl",
             "99",
         ]);
@@ -1116,21 +1155,7 @@ async fn ingest_document_bytes(
         .decode(bytes_base64.trim())
         .map_err(|e| format!("Invalid Base64 file payload: {e}"))?;
 
-    let embed_port = ensure_embedding_sidecar(&app, &state).await?;
-    if let Ok(mut slot) = state.embed_process.lock() {
-        slot.last_active = Instant::now();
-    }
-
-    rag::ingest_bytes(
-        &app,
-        &state.http,
-        &state.rag_cache,
-        embed_port,
-        &thread_id,
-        &file_name,
-        raw_bytes,
-    )
-    .await
+    rag::ingest_bytes(&app, &state, &thread_id, &file_name, raw_bytes).await
 }
 
 #[tauri::command]
@@ -1140,22 +1165,9 @@ async fn ingest_document_paths(
     thread_id: String,
     paths: Vec<String>,
 ) -> Result<Vec<rag::IndexedDocument>, String> {
-    let embed_port = ensure_embedding_sidecar(&app, &state).await?;
-    if let Ok(mut slot) = state.embed_process.lock() {
-        slot.last_active = Instant::now();
-    }
-
     let mut indexed = Vec::with_capacity(paths.len());
     for p in paths {
-        let doc = rag::ingest_file_from_path(
-            &app,
-            &state.http,
-            &state.rag_cache,
-            embed_port,
-            &thread_id,
-            &p,
-        )
-        .await?;
+        let doc = rag::ingest_file_from_path(&app, &state, &thread_id, &p).await?;
         indexed.push(doc);
     }
     Ok(indexed)
@@ -1278,20 +1290,18 @@ async fn send_chat_stream(
                 if let Ok(mut slot) = state.embed_process.lock() {
                     slot.last_active = Instant::now();
                 }
-                if let Ok(hits) = rag::search_thread_documents(
-                    &app,
-                    &state.http,
-                    &state.rag_cache,
-                    embed_port,
-                    &thread_id,
-                    &last_user.content,
-                    None,
-                    6,
-                )
-                .await
-                {
-                    auto_rag_passages = hits;
-                }
+              if let Ok(hits) = rag::search_thread_documents(
+                  &app,
+                  &state,
+                  &thread_id,
+                  &last_user.content,
+                  None,
+                  6,
+              )
+              .await
+              {
+                  auto_rag_passages = hits;
+              }
             }
 
             let _ = app.emit(
@@ -1609,11 +1619,13 @@ pub fn build_app() -> tauri::App {
     let process = Arc::new(StdMutex::new(ProcessSlot::new()));
     let embed_process = Arc::new(StdMutex::new(ProcessSlot::new()));
     let active_streams = Arc::new(AtomicUsize::new(0));
+    let active_embeddings = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
     let idle_process = process.clone();
     let idle_embed_process = embed_process.clone();
     let idle_streams = active_streams.clone();
+    let idle_embeddings = active_embeddings.clone();
     let idle_shutting_down = shutting_down.clone();
 
     let app_state = AppState {
@@ -1621,11 +1633,13 @@ pub fn build_app() -> tauri::App {
         embed_process,
         start_lock: Arc::new(AsyncMutex::new(())),
         embed_start_lock: Arc::new(AsyncMutex::new(())),
+        embed_request_lock: Arc::new(AsyncMutex::new(())),
         rag_cache: Arc::new(RwLock::new(HashMap::new())),
         is_downloading: Arc::new(AtomicBool::new(false)),
         download_cancel: Arc::new(AtomicBool::new(false)),
         chat_cancel: Arc::new(AtomicBool::new(false)),
         active_streams,
+        active_embeddings,
         shutting_down,
         http,
     };
@@ -1665,11 +1679,25 @@ pub fn build_app() -> tauri::App {
                             }
                         }
                     }
-
+                      if idle_embeddings.load(Ordering::SeqCst) == 0 {
+                                if let Ok(mut emb) = idle_embed_process.lock() {
+                                    if emb.child.is_some()
+                                        && emb.ready
+                                        && emb.last_active.elapsed()
+                                            > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
+                                    {
+                                        emb.ready = false;
+                                        if let Some(child) = emb.child.take() {
+                                            let _ = child.kill();
+                                        }
+                                    }
+                                }
+                            }
                     // 2. Unload primary chat LLM sidecar after 180s of inactivity
                     if idle_streams.load(Ordering::SeqCst) > 0 {
                         continue;
                     }
+                  
                     let should_unload = {
                         if let Ok(mut slot) = idle_process.lock() {
                             if slot.child.is_some()
