@@ -21,3 +21,5 @@ futures-util = "0.3"
 sha2 = "0.10"
 chrono = "0.4"
 tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros"] }
+meval = "0.2"
+html2text = "0.16"
