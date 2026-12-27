@@ -1,7 +1,7 @@
+mod ocr;
 mod rag;
 mod threads;
 mod tools;
-mod ocr;
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -31,7 +31,7 @@ const MIN_CONTEXT_WINDOW: u32 = 16384;
 const MAX_HISTORY_MESSAGES: usize = 20;
 
 const DEFAULT_MANIFEST_JSON: &str = r#"{
-  "version": "2026.12-rag",
+  "version": "2026.12-rag-vision",
   "profiles": {
     "default": {
       "model_id": "gemma-4-e2b-it-q4_0",
@@ -46,18 +46,18 @@ const DEFAULT_MANIFEST_JSON: &str = r#"{
           "bytes": 2840000000
         },
         {
-          "name": "bge-small-en-v1.5-f16.gguf",
-          "role": "embedding",
-          "url": "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-f16.gguf",
-          "sha256": "f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999",
-          "bytes": 67308128
-        },
-        {
           "name": "mmproj-gemma-4-E2B-it-Q8_0.gguf",
           "role": "mmproj",
           "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
           "sha256": "",
           "bytes": 620000000
+        },
+        {
+          "name": "bge-small-en-v1.5-f16.gguf",
+          "role": "embedding",
+          "url": "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-f16.gguf",
+          "sha256": "f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999",
+          "bytes": 67308128
         }
       ]
     }
@@ -116,7 +116,7 @@ pub struct ChatMessage {
     pub role: String,
     pub content: String,
     #[serde(default)]
-    pub images: Vec<String>
+    pub images: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -259,33 +259,6 @@ pub struct AppState {
     pub http: reqwest::Client,
 }
 
-pub struct EmbedActivityGuard {
-    counter: Arc<AtomicUsize>,
-    process: Arc<StdMutex<ProcessSlot>>,
-}
-
-impl EmbedActivityGuard {
-    pub fn new(state: &AppState) -> Self {
-        state.active_embeddings.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut slot) = state.embed_process.lock() {
-            slot.last_active = Instant::now();
-        }
-        Self {
-            counter: state.active_embeddings.clone(),
-            process: state.embed_process.clone(),
-        }
-    }
-}
-
-impl Drop for EmbedActivityGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
-        if let Ok(mut slot) = self.process.lock() {
-            slot.last_active = Instant::now();
-        }
-    }
-}
-
 struct DownloadFlagGuard(Arc<AtomicBool>);
 impl Drop for DownloadFlagGuard {
     fn drop(&mut self) {
@@ -298,6 +271,31 @@ struct StreamCountGuard {
     process: Arc<StdMutex<ProcessSlot>>,
 }
 impl Drop for StreamCountGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.process.lock() {
+            slot.last_active = Instant::now();
+        }
+    }
+}
+
+pub struct EmbedActivityGuard {
+    counter: Arc<AtomicUsize>,
+    process: Arc<StdMutex<ProcessSlot>>,
+}
+impl EmbedActivityGuard {
+    pub fn new(state: &AppState) -> Self {
+        state.active_embeddings.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = state.embed_process.lock() {
+            slot.last_active = Instant::now();
+        }
+        Self {
+            counter: state.active_embeddings.clone(),
+            process: state.embed_process.clone(),
+        }
+    }
+}
+impl Drop for EmbedActivityGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
         if let Ok(mut slot) = self.process.lock() {
@@ -370,7 +368,7 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
 
     for msg in raw {
         let text = msg.content.trim();
-        if text.is_empty() {
+        if text.is_empty() && msg.images.is_empty() {
             continue;
         }
         let role = if msg.role == "assistant" {
@@ -385,8 +383,13 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
 
         if let Some(prev) = cleaned.last_mut() {
             if prev.role == role {
-                prev.content.push_str("\n\n");
-                prev.content.push_str(text);
+                if !text.is_empty() {
+                    if !prev.content.is_empty() {
+                        prev.content.push_str("\n\n");
+                    }
+                    prev.content.push_str(text);
+                }
+                prev.images.extend(msg.images.iter().cloned());
                 continue;
             }
         }
@@ -394,6 +397,7 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
         cleaned.push(ChatMessage {
             role: role.to_string(),
             content: text.to_string(),
+            images: msg.images.clone(),
         });
     }
 
@@ -406,6 +410,14 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
     }
 
     cleaned
+}
+
+async fn is_valid_gguf_header(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path).await else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).await.is_ok() && &magic == b"GGUF"
 }
 
 async fn sha256_file_streaming(
@@ -436,28 +448,32 @@ async fn sha256_file_streaming(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-async fn is_valid_gguf_header(path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(path).await else { return false; };
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).await.is_ok() && &magic == b"GGUF"
-}
-
 async fn is_file_verified(dir: &Path, mf: &ModelFile) -> bool {
     let file_path = dir.join(&mf.name);
     let stamp_path = dir.join(format!("{}.verified", mf.name));
     let Ok(meta) = fs::metadata(&file_path).await else {
         return false;
     };
-    let expected_stamp = format!("{}:{}", mf.sha256.to_lowercase(), meta.len());
 
+    if mf.sha256.trim().is_empty() {
+        let expected_stamp = format!("gguf:{}", meta.len());
+        if let Ok(saved_stamp) = fs::read_to_string(&stamp_path).await {
+            if saved_stamp.trim() == expected_stamp {
+                return true;
+            }
+        }
+        if meta.len() > 1024 * 1024 && is_valid_gguf_header(&file_path).await {
+            let _ = fs::write(&stamp_path, expected_stamp).await;
+            return true;
+        }
+        return false;
+    }
+
+    let expected_stamp = format!("{}:{}", mf.sha256.to_lowercase(), meta.len());
     if let Ok(saved_stamp) = fs::read_to_string(&stamp_path).await {
         if saved_stamp.trim() == expected_stamp {
             return true;
         }
-    }
-
-    if mf.sha256.trim().is_empty() {
-        return meta.len() > 1024 * 1024 && is_valid_gguf_header(&file_path).await;
     }
 
     if let Ok(actual_hash) = sha256_file_streaming(&file_path, None).await {
@@ -486,6 +502,14 @@ fn chat_weight_path(dir: &Path, profile: &ModelProfile) -> PathBuf {
         .find(|f| f.role == "chat" || (f.role.is_empty() && f.name.ends_with(".gguf")))
         .map(|f| dir.join(&f.name))
         .unwrap_or_else(|| dir.join(&profile.files[0].name))
+}
+
+fn mmproj_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
+    profile
+        .files
+        .iter()
+        .find(|f| f.role == "mmproj")
+        .map(|f| dir.join(&f.name))
 }
 
 fn embedding_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
@@ -521,14 +545,6 @@ fn emit_sidecar_status(app: &AppHandle, status: &str, message: Option<String>) {
     );
 }
 
-fn mmproj_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
-    profile
-        .files
-        .iter()
-        .find(|f| f.role == "mmproj")
-        .map(|f| dir.join(&f.name))
-}
-
 async fn start_sidecar_and_wait(
     app: &AppHandle,
     state: &AppState,
@@ -561,10 +577,29 @@ async fn start_sidecar_and_wait(
     let port = pick_available_port(PREFERRED_PORT)?;
     emit_sidecar_status(app, "starting", None);
 
-    let model_arg = weight_path.to_string_lossy().to_string();
     let effective_ctx = profile.context_cap.max(MIN_CONTEXT_WINDOW);
-    let ctx_arg = effective_ctx.to_string();
-    let port_arg = port.to_string();
+    let mut server_args = vec![
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "-m".to_string(),
+        weight_path.to_string_lossy().to_string(),
+        "-c".to_string(),
+        effective_ctx.to_string(),
+        "-np".to_string(),
+        "1".to_string(),
+        "-ngl".to_string(),
+        "99".to_string(),
+        "--jinja".to_string(),
+    ];
+
+    if let Some(mmproj) = mmproj_weight_path(&dir, profile) {
+        if fs::try_exists(&mmproj).await.unwrap_or(false) {
+            server_args.push("--mmproj".to_string());
+            server_args.push(mmproj.to_string_lossy().to_string());
+        }
+    }
 
     let sidecar_cmd = app
         .shell()
@@ -574,21 +609,7 @@ async fn start_sidecar_and_wait(
                 "Assistant engine binary missing ({e}). Check that llama-server is placed in src-tauri/binaries/."
             )
         })?
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port_arg,
-            "-m",
-            &model_arg,
-            "-c",
-            &ctx_arg,
-            "-np",
-            "1",
-            "-ngl",
-            "99",
-            "--jinja",
-        ]);
+        .args(&server_args);
 
     let (mut rx, child) = sidecar_cmd
         .spawn()
@@ -683,22 +704,6 @@ async fn start_sidecar_and_wait(
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-  let mut server_args = vec![
-        "--host".to_string(), "127.0.0.1".to_string(),
-        "--port".to_string(), port_arg,
-        "-m".to_string(), model_arg,
-        "-c".to_string(), ctx_arg,
-        "-np".to_string(), "1".to_string(),
-        "-ngl".to_string(), "99".to_string(),
-        "--jinja".to_string(),
-    ];
-    if let Some(mmproj) = mmproj_weight_path(&dir, profile) {
-        if fs::try_exists(&mmproj).await.unwrap_or(false) {
-            server_args.push("--mmproj".to_string());
-            server_args.push(mmproj.to_string_lossy().to_string());
-        }
-    }
-
     if let Ok(mut slot) = state.process.lock() {
         if let Some(child) = slot.child.take() {
             let _ = child.kill();
@@ -720,8 +725,6 @@ pub async fn restart_embedding_sidecar(app: &AppHandle, state: &AppState) -> Res
     ensure_embedding_sidecar(app, state).await
 }
 
-/// Starts the lightweight local embedding sidecar (`bge-small-en-v1.5-f16.gguf`) on demand
-/// and automatically unloads it after 90 seconds of inactivity to keep RAM usage minimal.
 pub async fn ensure_embedding_sidecar(app: &AppHandle, state: &AppState) -> Result<u16, String> {
     let _guard = state.embed_start_lock.lock().await;
 
@@ -950,7 +953,11 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
 
     for mf in &profile.files {
         if is_file_verified(&dir, mf).await {
-            completed_prior_files += mf.bytes;
+            let final_len = fs::metadata(dir.join(&mf.name))
+                .await
+                .map(|m| m.len())
+                .unwrap_or(mf.bytes);
+            completed_prior_files += final_len;
             continue;
         }
 
@@ -971,17 +978,28 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             .map_err(|e| format!("Network connection error: {e}"))?;
 
         if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            if let Ok(hash) = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await {
-                if hash == mf.sha256.to_lowercase() {
-                    fs::rename(&part_path, &final_path)
-                        .await
-                        .map_err(|e| format!("Could not finalize assistant files: {e}"))?;
-                    let len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
-                    let _ =
-                        fs::write(&stamp_path, format!("{}:{len}", mf.sha256.to_lowercase())).await;
-                    completed_prior_files += mf.bytes;
-                    continue;
-                }
+            let part_ok = if mf.sha256.trim().is_empty() {
+                existing_len > 1024 * 1024 && is_valid_gguf_header(&part_path).await
+            } else {
+                sha256_file_streaming(&part_path, Some(&state.download_cancel))
+                    .await
+                    .map(|h| h == mf.sha256.to_lowercase())
+                    .unwrap_or(false)
+            };
+
+            if part_ok {
+                fs::rename(&part_path, &final_path)
+                    .await
+                    .map_err(|e| format!("Could not finalize assistant files: {e}"))?;
+                let len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
+                let stamp = if mf.sha256.trim().is_empty() {
+                    format!("gguf:{len}")
+                } else {
+                    format!("{}:{len}", mf.sha256.to_lowercase())
+                };
+                let _ = fs::write(&stamp_path, stamp).await;
+                completed_prior_files += len;
+                continue;
             }
             let _ = fs::remove_file(&part_path).await;
             existing_len = 0;
@@ -1053,15 +1071,13 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
                 return Err("Download paused.".into());
             }
 
-            let next_chunk = tokio::time::timeout(
-                Duration::from_secs(CHUNK_TIMEOUT_SECS),
-                stream.next(),
-            )
-            .await
-            .map_err(|_| {
-                "Connection stalled. Progress is saved — check your Wi-Fi and click Continue."
-                    .to_string()
-            })?;
+            let next_chunk =
+                tokio::time::timeout(Duration::from_secs(CHUNK_TIMEOUT_SECS), stream.next())
+                    .await
+                    .map_err(|_| {
+                        "Connection stalled. Progress is saved — check your Wi-Fi and click Continue."
+                            .to_string()
+                    })?;
 
             let Some(chunk_res) = next_chunk else {
                 break;
@@ -1113,30 +1129,48 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             },
         );
 
-        if mf.sha256.trim().is_empty() {
+        let stamp_prefix = if mf.sha256.trim().is_empty() {
             if !is_valid_gguf_header(&part_path).await {
                 let _ = fs::remove_file(&part_path).await;
-                return Err(format!("Downloaded file '{}' was not a valid GGUF file.", mf.name));
+                let err = format!(
+                    "Downloaded file '{}' was not a valid GGUF file and has been reset. Please try again.",
+                    mf.name
+                );
+                let _ = app.emit(
+                    "model-download-progress",
+                    DownloadProgressPayload {
+                        downloaded: completed_prior_files,
+                        total: grand_total,
+                        speed_bps: 0,
+                        status: "error".into(),
+                        message: Some(err.clone()),
+                    },
+                );
+                return Err(err);
             }
+            "gguf".to_string()
         } else {
-            let actual_hash = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
+            let actual_hash =
+                sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
             if actual_hash != mf.sha256.to_lowercase() {
-            let _ = fs::remove_file(&part_path).await;
-            let err =
-                "Downloaded file was incomplete or corrupted and has been reset. Please try again."
-                    .to_string();
-            let _ = app.emit(
-                "model-download-progress",
-                DownloadProgressPayload {
-                    downloaded: completed_prior_files,
-                    total: grand_total,
-                    speed_bps: 0,
-                    status: "error".into(),
-                    message: Some(err.clone()),
-                },
-            );
-            return Err(err);
-        }
+                let _ = fs::remove_file(&part_path).await;
+                let err =
+                    "Downloaded file was incomplete or corrupted and has been reset. Please try again."
+                        .to_string();
+                let _ = app.emit(
+                    "model-download-progress",
+                    DownloadProgressPayload {
+                        downloaded: completed_prior_files,
+                        total: grand_total,
+                        speed_bps: 0,
+                        status: "error".into(),
+                        message: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
+            mf.sha256.to_lowercase()
+        };
 
         fs::rename(&part_path, &final_path)
             .await
@@ -1145,11 +1179,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             .await
             .map(|m| m.len())
             .unwrap_or(downloaded);
-        let _ = fs::write(
-            &stamp_path,
-            format!("{}:{final_len}", mf.sha256.to_lowercase()),
-        )
-        .await;
+        let _ = fs::write(&stamp_path, format!("{stamp_prefix}:{final_len}")).await;
         completed_prior_files += final_len;
     }
 
@@ -1191,7 +1221,7 @@ async fn set_searxng_url(app: AppHandle, url: Option<String>) -> Result<String, 
     tools::save_searxng_url(&app, url).await
 }
 
-// --- Local Document RAG Commands ---
+// --- Local Document & OCR RAG Commands ---
 
 #[tauri::command]
 async fn ingest_document_bytes(
@@ -1316,7 +1346,6 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
-    // Check if this chat thread has local indexed RAG documents
     let attached_docs = rag::list_documents(&app, &state.rag_cache, &thread_id)
         .await
         .unwrap_or_default();
@@ -1381,7 +1410,6 @@ async fn send_chat_stream(
         )
     }));
 
-    // === REPLACED `for m in &clean_history` WITH MULTIMODAL VISION SUPPORT ===
     let model_dir = models_base_dir(&app)?.join(&profile.model_id);
     let vision_ready = match mmproj_weight_path(&model_dir, &profile) {
         Some(p) => fs::try_exists(&p).await.unwrap_or(false),
@@ -1420,7 +1448,6 @@ async fn send_chat_stream(
             }));
         }
     }
-    // =========================================================================
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if state.chat_cancel.load(Ordering::SeqCst) {
@@ -1640,13 +1667,7 @@ async fn send_chat_stream(
 
             if vision_ready {
                 if let Some(jpeg_data_url) = visual_followup_b64 {
-                    api_messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": [
-                            { "type": "image_url", "image_url": { "url": jpeg_data_url } },
-                            { "type": "text", "text": "Here is the rendered visual image of the requested document page. Analyze any charts, diagrams, figures, or visual tables shown above." }
-                        ]
-                    }));
+                    pending_visual_pages.push(jpeg_data_url);
                 }
             }
 
@@ -1668,7 +1689,6 @@ async fn send_chat_stream(
             }));
         }
 
-        // Append any visually rendered PDF pages AFTER all tool responses in this round
         if !pending_visual_pages.is_empty() {
             let mut parts: Vec<serde_json::Value> = pending_visual_pages
                 .into_iter()
@@ -1725,7 +1745,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CraftGPTDesktop/0.9.0")
+        .user_agent("LocalDesk/0.9.0")
         .build()
         .expect("Failed to construct HTTP client");
 
@@ -1779,38 +1799,24 @@ pub fn build_app() -> tauri::App {
                         break;
                     }
 
-                    // 1. Unload embedding sidecar after 90s of inactivity
-                    if let Ok(mut emb) = idle_embed_process.lock() {
-                        if emb.child.is_some()
-                            && emb.ready
-                            && emb.last_active.elapsed()
-                                > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
-                        {
-                            emb.ready = false;
-                            if let Some(child) = emb.child.take() {
-                                let _ = child.kill();
+                    if idle_embeddings.load(Ordering::SeqCst) == 0 {
+                        if let Ok(mut emb) = idle_embed_process.lock() {
+                            if emb.child.is_some()
+                                && emb.ready
+                                && emb.last_active.elapsed()
+                                    > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
+                            {
+                                emb.ready = false;
+                                if let Some(child) = emb.child.take() {
+                                    let _ = child.kill();
+                                }
                             }
                         }
                     }
-                      if idle_embeddings.load(Ordering::SeqCst) == 0 {
-                                if let Ok(mut emb) = idle_embed_process.lock() {
-                                    if emb.child.is_some()
-                                        && emb.ready
-                                        && emb.last_active.elapsed()
-                                            > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
-                                    {
-                                        emb.ready = false;
-                                        if let Some(child) = emb.child.take() {
-                                            let _ = child.kill();
-                                        }
-                                    }
-                                }
-                            }
-                    // 2. Unload primary chat LLM sidecar after 180s of inactivity
+
                     if idle_streams.load(Ordering::SeqCst) > 0 {
                         continue;
                     }
-                  
                     let should_unload = {
                         if let Ok(mut slot) = idle_process.lock() {
                             if slot.child.is_some()
