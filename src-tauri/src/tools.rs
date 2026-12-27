@@ -118,6 +118,9 @@ Operating principles:\n\
                 "- {} (doc_id: {}, pages: {}, chunks: {})\n",
                 doc.file_name, doc.doc_id, doc.page_count, doc.chunk_count
             ));
+            if !doc.outline.is_empty() {
+                prompt.push_str(&format!("  Outline: {}\n", doc.outline.join(" | ")));
+            }
         }
     }
 
@@ -405,6 +408,32 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value>
                 }
             }
         }));
+
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_document_pages",
+                "description": "Read full contiguous pages (up to 4 pages per call, 1-based) from an indexed multi-page PDF or document. Use this when the user asks about specific page numbers, full tables on a page, or chapter summaries.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_name": {
+                            "type": "string",
+                            "description": "Document file name (or doc_id)."
+                        },
+                        "start_page": {
+                            "type": "integer",
+                            "description": "1-based starting page number."
+                        },
+                        "end_page": {
+                            "type": "integer",
+                            "description": "1-based ending page number (inclusive, max start_page + 3)."
+                        }
+                    },
+                    "required": ["file_name", "start_page"]
+                }
+            }
+        }));
     }
 
     tools
@@ -505,6 +534,16 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
                 format!("Reading section from \"{f}\"...")
             }
         }
+        "read_document_pages" => {
+            let f = args["file_name"].as_str().unwrap_or("document").trim();
+            let sp = args["start_page"].as_u64().unwrap_or(1);
+            let ep = args["end_page"].as_u64().unwrap_or(sp);
+            if done {
+                format!("Read page(s) {sp}–{ep} of \"{f}\"")
+            } else {
+                format!("Reading page(s) {sp}–{ep} of \"{f}\"...")
+            }
+        }
         _ => {
             if done {
                 format!("Completed {name}")
@@ -528,25 +567,12 @@ pub async fn execute_tool(
         "evaluate_math" => run_math(args["expression"].as_str().unwrap_or("")),
         "manage_records" => run_manage_records(app, args).await,
         "set_timer" => run_set_timer(app, args),
-        "index_local_document" => {
+"index_local_document" => {
             let path = args["file_path"].as_str().unwrap_or("").trim();
             if path.is_empty() {
                 return json!({ "error": "Parameter 'file_path' is required." }).to_string();
             }
-            let embed_port = match crate::ensure_embedding_sidecar(app, state).await {
-                Ok(p) => p,
-                Err(e) => return json!({ "error": e }).to_string(),
-            };
-            match crate::rag::ingest_file_from_path(
-                app,
-                http,
-                &state.rag_cache,
-                embed_port,
-                thread_id,
-                path,
-            )
-            .await
-            {
+            match crate::rag::ingest_file_from_path(app, state, thread_id, path).await {
                 Ok(doc) => json!({ "status": "indexed", "document": doc }).to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
             }
@@ -555,19 +581,8 @@ pub async fn execute_tool(
             let query = args["query"].as_str().unwrap_or("").trim();
             let file_name = args["file_name"].as_str().map(str::trim).filter(|s| !s.is_empty());
             let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
-            let embed_port = match crate::ensure_embedding_sidecar(app, state).await {
-                Ok(p) => p,
-                Err(e) => return json!({ "error": e }).to_string(),
-            };
             match crate::rag::search_thread_documents(
-                app,
-                http,
-                &state.rag_cache,
-                embed_port,
-                thread_id,
-                query,
-                file_name,
-                top_k,
+                app, state, thread_id, query, file_name, top_k,
             )
             .await
             {
@@ -586,6 +601,24 @@ pub async fn execute_tool(
                         .collect();
                     json!({ "query": query, "passages": formatted }).to_string()
                 }
+                Err(e) => json!({ "error": e }).to_string(),
+            }
+        }
+        "read_document_pages" => {
+            let file_name = args["file_name"].as_str().unwrap_or("");
+            let start_page = args["start_page"].as_u64().unwrap_or(1) as usize;
+            let end_page = args["end_page"].as_u64().unwrap_or(start_page as u64) as usize;
+            match crate::rag::read_document_pages(
+                app,
+                &state.rag_cache,
+                thread_id,
+                file_name,
+                start_page,
+                end_page,
+            )
+            .await
+            {
+                Ok(val) => val.to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
             }
         }
