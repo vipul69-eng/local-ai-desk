@@ -66,6 +66,7 @@ export interface UiChatMessage {
   role: "user" | "assistant";
   content: string;
   attachments?: string[];
+  images?: string[];
   toolSteps?: ToolStep[];
 }
 
