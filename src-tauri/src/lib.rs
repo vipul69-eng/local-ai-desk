@@ -51,6 +51,13 @@ const DEFAULT_MANIFEST_JSON: &str = r#"{
           "url": "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-f16.gguf",
           "sha256": "f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999",
           "bytes": 67308128
+        },
+        {
+          "name": "mmproj-gemma-4-E2B-it-Q8_0.gguf",
+          "role": "mmproj",
+          "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
+          "sha256": "",
+          "bytes": 620000000
         }
       ]
     }
@@ -108,6 +115,8 @@ pub struct SidecarStatusPayload {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<String>
 }
 
 #[derive(Serialize, Clone)]
@@ -427,6 +436,12 @@ async fn sha256_file_streaming(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+async fn is_valid_gguf_header(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path).await else { return false; };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).await.is_ok() && &magic == b"GGUF"
+}
+
 async fn is_file_verified(dir: &Path, mf: &ModelFile) -> bool {
     let file_path = dir.join(&mf.name);
     let stamp_path = dir.join(format!("{}.verified", mf.name));
@@ -439,6 +454,10 @@ async fn is_file_verified(dir: &Path, mf: &ModelFile) -> bool {
         if saved_stamp.trim() == expected_stamp {
             return true;
         }
+    }
+
+    if mf.sha256.trim().is_empty() {
+        return meta.len() > 1024 * 1024 && is_valid_gguf_header(&file_path).await;
     }
 
     if let Ok(actual_hash) = sha256_file_streaming(&file_path, None).await {
@@ -500,6 +519,14 @@ fn emit_sidecar_status(app: &AppHandle, status: &str, message: Option<String>) {
             message,
         },
     );
+}
+
+fn mmproj_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
+    profile
+        .files
+        .iter()
+        .find(|f| f.role == "mmproj")
+        .map(|f| dir.join(&f.name))
 }
 
 async fn start_sidecar_and_wait(
@@ -654,6 +681,22 @@ async fn start_sidecar_and_wait(
             }
         }
         tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+  let mut server_args = vec![
+        "--host".to_string(), "127.0.0.1".to_string(),
+        "--port".to_string(), port_arg,
+        "-m".to_string(), model_arg,
+        "-c".to_string(), ctx_arg,
+        "-np".to_string(), "1".to_string(),
+        "-ngl".to_string(), "99".to_string(),
+        "--jinja".to_string(),
+    ];
+    if let Some(mmproj) = mmproj_weight_path(&dir, profile) {
+        if fs::try_exists(&mmproj).await.unwrap_or(false) {
+            server_args.push("--mmproj".to_string());
+            server_args.push(mmproj.to_string_lossy().to_string());
+        }
     }
 
     if let Ok(mut slot) = state.process.lock() {
@@ -1070,8 +1113,14 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             },
         );
 
-        let actual_hash = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
-        if actual_hash != mf.sha256.to_lowercase() {
+        if mf.sha256.trim().is_empty() {
+            if !is_valid_gguf_header(&part_path).await {
+                let _ = fs::remove_file(&part_path).await;
+                return Err(format!("Downloaded file '{}' was not a valid GGUF file.", mf.name));
+            }
+        } else {
+            let actual_hash = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
+            if actual_hash != mf.sha256.to_lowercase() {
             let _ = fs::remove_file(&part_path).await;
             let err =
                 "Downloaded file was incomplete or corrupted and has been reset. Please try again."
@@ -1287,22 +1336,17 @@ async fn send_chat_stream(
                 },
             );
 
-            if let Ok(embed_port) = ensure_embedding_sidecar(&app, &state).await {
-                if let Ok(mut slot) = state.embed_process.lock() {
-                    slot.last_active = Instant::now();
-                }
-              if let Ok(hits) = rag::search_thread_documents(
-                  &app,
-                  &state,
-                  &thread_id,
-                  &last_user.content,
-                  None,
-                  6,
-              )
-              .await
-              {
-                  auto_rag_passages = hits;
-              }
+            if let Ok(hits) = rag::search_thread_documents(
+                &app,
+                &state,
+                &thread_id,
+                &last_user.content,
+                None,
+                6,
+            )
+            .await
+            {
+                auto_rag_passages = hits;
             }
 
             let _ = app.emit(
@@ -1337,12 +1381,46 @@ async fn send_chat_stream(
         )
     }));
 
-    for m in &clean_history {
-        api_messages.push(serde_json::json!({
-            "role": m.role,
-            "content": m.content
-        }));
+    // === REPLACED `for m in &clean_history` WITH MULTIMODAL VISION SUPPORT ===
+    let model_dir = models_base_dir(&app)?.join(&profile.model_id);
+    let vision_ready = match mmproj_weight_path(&model_dir, &profile) {
+        Some(p) => fs::try_exists(&p).await.unwrap_or(false),
+        None => false,
+    };
+
+    let msg_count = clean_history.len();
+    for (idx, m) in clean_history.iter().enumerate() {
+        let include_images =
+            vision_ready && m.role == "user" && !m.images.is_empty() && idx + 3 >= msg_count;
+        if include_images {
+            let mut parts = Vec::with_capacity(m.images.len() + 1);
+            for data_url in &m.images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url }
+                }));
+            }
+            let text_body = if m.content.trim().is_empty() {
+                "Analyze the attached image(s)."
+            } else {
+                m.content.as_str()
+            };
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": text_body
+            }));
+            api_messages.push(serde_json::json!({
+                "role": "user",
+                "content": parts
+            }));
+        } else {
+            api_messages.push(serde_json::json!({
+                "role": m.role,
+                "content": m.content
+            }));
+        }
     }
+    // =========================================================================
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if state.chat_cancel.load(Ordering::SeqCst) {
@@ -1540,6 +1618,8 @@ async fn send_chat_stream(
             "tool_calls": assistant_tool_calls
         }));
 
+        let mut pending_visual_pages: Vec<String> = Vec::new();
+
         for (call_id, fn_name, args_val) in resolved_calls {
             let _ = app.emit(
                 "chat-tool-activity",
@@ -1551,12 +1631,23 @@ async fn send_chat_stream(
                 },
             );
 
-            let tool_output =
+            let (tool_output, visual_followup_b64) =
                 tools::execute_tool(&app, &state, &thread_id, &fn_name, &args_val).await;
 
-            // If the LLM just indexed a desktop document in Round 0, unlock `search_documents` for Round 1
             if fn_name == "index_local_document" && tool_output.contains("\"status\":\"indexed\"") {
                 has_indexed_docs = true;
+            }
+
+            if vision_ready {
+                if let Some(jpeg_data_url) = visual_followup_b64 {
+                    api_messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": [
+                            { "type": "image_url", "image_url": { "url": jpeg_data_url } },
+                            { "type": "text", "text": "Here is the rendered visual image of the requested document page. Analyze any charts, diagrams, figures, or visual tables shown above." }
+                        ]
+                    }));
+                }
             }
 
             let _ = app.emit(
@@ -1574,6 +1665,27 @@ async fn send_chat_stream(
                 "tool_call_id": call_id,
                 "name": fn_name,
                 "content": tool_output
+            }));
+        }
+
+        // Append any visually rendered PDF pages AFTER all tool responses in this round
+        if !pending_visual_pages.is_empty() {
+            let mut parts: Vec<serde_json::Value> = pending_visual_pages
+                .into_iter()
+                .map(|url| {
+                    serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": url }
+                    })
+                })
+                .collect();
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": "Here is the rendered visual image of the requested document page(s). Analyze any charts, diagrams, figures, or visual tables shown above."
+            }));
+            api_messages.push(serde_json::json!({
+                "role": "user",
+                "content": parts
             }));
         }
     }
